@@ -99,7 +99,7 @@ export class MatchStreamClient {
   private readonly seenChatEvents = new Set<string>()
   private readonly seenCommentaryEvents = new Set<string>()
   private readonly onOnline = () => this.connect()
-  private readonly onOffline = () => { this.setStatus('offline'); this.closeSocket(1001, 'Browser offline.') }
+  private readonly onOffline = () => { this.setStatus('offline'); this.closeSocket(1000, 'Browser offline.') }
   private readonly onVisibility = () => { if (document.visibilityState === 'visible' && (!this.socket || this.socket.readyState > 1)) this.connect() }
 
   constructor(private readonly options: MatchStreamClientOptions) {
@@ -113,7 +113,7 @@ export class MatchStreamClient {
       onSnapshot: options.onSnapshot,
       onRecovering: (recovering) => { if (recovering) this.setStatus('recovering'); else if (this.streamReady && this.socket?.readyState === 1) this.setStatus('live') },
       onError: () => this.setStatus('error'),
-      onOverflow: () => this.closeSocket(1013, 'Recovering persisted match history.'),
+      onOverflow: () => this.closeSocket(4013, 'Recovering persisted match history.'),
     })
   }
 
@@ -160,7 +160,7 @@ export class MatchStreamClient {
     socket.onmessage = (message) => {
       if (this.socket !== socket) return
       let frame: MatchStreamFrame
-      try { frame = JSON.parse(String(message.data)) as MatchStreamFrame } catch { this.setStatus('error'); this.closeSocket(1002, 'Malformed stream frame.'); return }
+      try { frame = JSON.parse(String(message.data)) as MatchStreamFrame } catch { this.setStatus('error'); this.closeSocket(4002, 'Malformed stream frame.'); return }
       if (frame?.type === 'ball' && Number.isSafeInteger(frame.seq)) this.processor.receive(frame)
       else if (frame?.type === 'ready' && frame.matchId === this.options.matchId) {
         void this.processor.reconcile().then(() => {
@@ -170,7 +170,7 @@ export class MatchStreamClient {
             this.setStatus(this.processor.isRecovering ? 'recovering' : 'live')
             this.options.onReady?.()
           }
-        }).catch(() => { this.setStatus('error'); this.closeSocket(1013, 'Could not reconcile match snapshot.') })
+        }).catch(() => { this.setStatus('error'); this.closeSocket(4013, 'Could not reconcile match snapshot.') })
       } else if (frame && typeof frame.type === 'string' && predictionEventTypes.has(frame.type as PredictionRealtimeEvent['type']) && 'eventId' in frame && typeof frame.eventId === 'string' && frame.matchId === this.options.matchId) {
         if (!this.seenPredictionEvents.has(frame.eventId)) {
           this.seenPredictionEvents.add(frame.eventId)
@@ -189,7 +189,7 @@ export class MatchStreamClient {
           if (this.seenCommentaryEvents.size > 1024) this.seenCommentaryEvents.delete(this.seenCommentaryEvents.values().next().value!)
           this.options.onCommentary?.(frame)
         }
-      } else { this.setStatus('error'); this.closeSocket(1002, 'Unknown stream frame.') }
+      } else { this.setStatus('error'); this.closeSocket(4002, 'Unknown stream frame.') }
     }
     socket.onerror = () => { if (this.socket === socket) this.setStatus('error') }
     socket.onclose = () => {
@@ -215,7 +215,9 @@ export class MatchStreamClient {
     if (!socket) return
     this.socket = null
     socket.onopen = null; socket.onmessage = null; socket.onclose = null; socket.onerror = null
-    socket.close(code, reason)
+    if (socket.readyState === 0 || socket.readyState === 1) {
+      socket.close(code, reason)
+    }
     if (this.running && this.isOnline()) this.scheduleReconnect()
   }
 

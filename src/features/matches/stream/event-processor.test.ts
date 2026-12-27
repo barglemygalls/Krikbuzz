@@ -52,10 +52,18 @@ class FakeSocket implements StreamSocket {
   onclose: StreamSocket['onclose'] = null
   onerror: StreamSocket['onerror'] = null
   closeCount = 0
+  closedCodes: number[] = []
   open() { this.readyState = 1; this.onopen?.(new Event('open')) }
   frame(value: unknown) { this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(value) })) }
   disconnect() { this.readyState = 3; this.onclose?.(new Event('close') as CloseEvent) }
-  close() { this.closeCount += 1; this.disconnect() }
+  close(code = 1000) {
+    if (code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new Error(`Invalid browser WebSocket close code: ${code}`)
+    }
+    this.closedCodes.push(code)
+    this.closeCount += 1
+    this.disconnect()
+  }
 }
 
 test('client reconnects once from the last contiguous sequence and cleans up on stop', async () => {
@@ -106,6 +114,11 @@ test('client reconnects once from the last contiguous sequence and cleans up on 
     sockets[2].frame({ type: 'unknown-event', eventId: 'bad-1', matchId: 'demo' })
     assert.deepEqual(notifications, ['open:demo:1:1'])
     assert.equal(sockets[2].closeCount, 1)
+    assert.deepEqual(sockets[2].closedCodes, [4002])
+    await waitFor(() => sockets.length === 4)
+    sockets[3].open()
+    listeners.get('offline')?.()
+    assert.deepEqual(sockets[3].closedCodes, [1000])
     client.stop()
     assert.equal(listeners.size, 0)
   } finally {

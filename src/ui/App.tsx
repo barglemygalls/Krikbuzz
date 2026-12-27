@@ -76,9 +76,6 @@ function Header({ path, go, user }: { path: string; go: (path: string) => void; 
     </header>
     <div className="mobile-topline">
       <span className="edition">CRICKET, IN PLAY</span>
-      <button className={`avatar-button${initial ? ' is-signed-in' : ''}`} type="button" aria-label={user ? `Open profile for ${user.name}` : 'Sign in or open profile'} onClick={() => go(user ? '/profile' : '/login')}>
-        {initial ?? <span className="avatar-guest" aria-hidden="true">○</span>}
-      </button>
     </div>
   </>
 }
@@ -237,7 +234,7 @@ function activeInnings(scorecard?: ScorecardResponse): InningsScorecard | undefi
 
 function MatchLayout({ path, go, currentUser }: { path: string; go: (path: string) => void; currentUser: StoredUser | null }) {
   const { data, error, loading, connection, predictionRevision, liveChatMessages, chatReadyRevision } = useDemoData()
-  const active = matchSections.find((item) => item.path === path) ?? matchSections[0]
+  const active = matchSections.find((item) => item.path === path)
   const subpage = path !== '/matches/demo'
   const current = activeInnings(data?.scorecard)
   const isStale = connection === 'offline' || connection === 'reconnecting' || connection === 'error'
@@ -254,11 +251,11 @@ function MatchLayout({ path, go, currentUser }: { path: string; go: (path: strin
       {isStale && !error && <div className="stale-banner" role="status"><span aria-hidden="true">!</span><span>{connection === 'offline' ? 'You are offline. Showing the last recorded score.' : connection === 'reconnecting' ? 'Connection interrupted. Reconnecting to catch up on missed deliveries.' : 'Stream error. Retrying automatically.'}</span></div>}
       <div className="score-layout">
         <div className="score-identity"><span className="eyebrow">MATCH CENTRE <span className="slash">/</span> DEMO</span><h1 id="match-title">{data?.match.title ?? 'The game, delivery by delivery.'}</h1><p className="score-note">{error ? `Match data unavailable: ${error}` : data ? (current?.target ? `Target ${current.target} · ${current.runRate.toFixed(2)} run rate` : `${data.match.venue ?? 'Krikbuzz Demo Cup'} · ${current?.runRate.toFixed(2) ?? '0.00'} run rate`) : loading ? 'Loading persisted match state…' : 'No match state is available.'}</p></div>
-        <div className="score-placeholder"><span className="score-label">{current ? `INNINGS ${current.inningsNumber}` : 'SCORE'}</span><strong className={current ? '' : 'is-empty'}>{current ? `${current.runs}<em>/</em>${current.wickets}` : '—'}</strong><span className="overs-placeholder">OVERS <b>{current?.overs ?? '—'}</b></span></div>
+        <div className="score-placeholder"><span className="score-label">{current ? `INNINGS ${current.inningsNumber}` : 'SCORE'}</span><strong className={current ? '' : 'is-empty'}>{current ? <>{current.runs}<em>/</em>{current.wickets}</> : '—'}</strong><span className="overs-placeholder">OVERS <b>{current?.overs ?? '—'}</b></span></div>
       </div>
       <div className="team-strip">{data?.match.teams.map((team, index) => <div className="team-name" key={team.id}><span className={`team-monogram${index ? ' alt' : ''}`} aria-hidden="true">{team.shortName?.slice(0, 1) ?? team.name.slice(0, 1)}</span><span title={team.name}>{team.name}<small>{team.score ? `${team.score.runs}/${team.score.wickets ?? 0} · ${team.score.overs} OVERS` : 'WAITING TO BAT'}</small></span></div>) ?? <div className="team-name"><span className="team-monogram" aria-hidden="true">—</span><span>Match teams<small>{error ? 'DATA UNAVAILABLE' : 'LOADING'}</small></span></div>}</div>
     </section>
-    <nav className="match-tabs" aria-label="Match sections">{matchSections.map((item) => <AppLink key={item.path} route={item} active={active.path === item.path} onClick={() => go(item.path)} />)}<button type="button" className={`ask-link${path.endsWith('/ask') ? ' is-active' : ''}`} aria-current={path.endsWith('/ask') ? 'page' : undefined} aria-label="Ask the Match" onClick={() => go('/matches/demo/ask')}><span aria-hidden="true">✳</span><span className="ask-link-label">Ask the Match</span></button></nav>
+    <nav className="match-tabs" aria-label="Match sections">{matchSections.map((item) => <AppLink key={item.path} route={item} active={active?.path === item.path} onClick={() => go(item.path)} />)}<button type="button" className={`ask-link${path.endsWith('/ask') ? ' is-active' : ''}`} aria-current={path.endsWith('/ask') ? 'page' : undefined} aria-label="Ask the Match" onClick={() => go('/matches/demo/ask')}><span aria-hidden="true">✳</span><span className="ask-link-label">Ask the Match</span></button></nav>
     {path.endsWith('/ask') ? <AskMatchView /> : path.endsWith('/scorecard') ? <ScorecardView scorecard={data?.scorecard} error={error} /> : path.endsWith('/predictions') ? <PredictionsView revision={predictionRevision} legalBalls={current?.legalBalls ?? 0} go={go} /> : path.endsWith('/leaderboard') ? <LeaderboardView revision={predictionRevision} currentUserId={currentUser?.id ?? null} /> : path.endsWith('/chat') ? <ChatView connection={connection} liveMessages={liveChatMessages} readyRevision={chatReadyRevision} go={go} /> : subpage ? <section className="route-foundation"><span className="eyebrow">DEMO MATCH <span className="slash">/</span> {labels[path]?.toUpperCase() ?? 'ASK THE MATCH'}</span><h2>{labels[path] ?? 'Ask the Match'}</h2><p>This section is ready for its later phase. No predictions, chat, or AI output is generated here.</p><button className="text-action" onClick={() => go('/matches/demo')}>← Return to match overview</button></section> : <MatchOverview data={data} error={error} loading={loading} go={go} />}
   </main>
 }
