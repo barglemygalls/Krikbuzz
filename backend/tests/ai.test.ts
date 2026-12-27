@@ -12,7 +12,8 @@ import {
 } from '../src/modules/ai/ai-provider.js'
 import { createAskService } from '../src/modules/ai/ask.service.js'
 import { createCommentaryWorker, type SaveCommentaryInput } from '../src/modules/ai/commentary.worker.js'
-import { answerQuestionFromFacts, type MatchFacts } from '../src/modules/ai/match-facts.js'
+import { answerQuestionFromFacts, buildInningsSummary, type MatchFacts } from '../src/modules/ai/match-facts.js'
+import { createInningsSummaryService } from '../src/modules/ai/innings-summary.service.js'
 import { createSlidingWindowRateLimiter } from '../src/modules/chat/rate-limiter.js'
 
 const sampleDelivery: DeliveryCommentaryContext = {
@@ -291,5 +292,69 @@ test('ask service guards unavailable questions, grounds AI answers, falls back o
   await assert.rejects(
     service.ask({ matchId: 'demo', question: 'score?', rateLimitKey: 'ip-2' }),
     (error: unknown) => error instanceof AppError && error.statusCode === 429,
+  )
+})
+
+test('innings summary computes 3 grounded highlights and falls back on AI hallucination or failure', async () => {
+  const facts = sampleFacts()
+  const inn1 = buildInningsSummary(facts, 1)
+  assert.ok(inn1)
+  assert.equal(inn1.highlights.length, 3)
+  assert.equal(inn1.source, 'computed')
+  assert.match(inn1.highlights[0].detail, /Arjun Mehta.*30/)
+  assert.match(inn1.highlights[1].detail, /Sameer Khan.*2\/18/)
+  assert.match(inn1.highlights[2].detail, /Extras: 4/)
+
+  const inn2 = buildInningsSummary(facts, 2)
+  assert.ok(inn2)
+  assert.equal(inn2.highlights.length, 3)
+  assert.match(inn2.highlights[2].detail, /Target 49.*27 runs needed from 22 legal balls/)
+
+  const completed = { ...sampleFacts(), status: 'completed' as const, resultText: 'Riverside XI won by 8 wickets' }
+  const inn2Done = buildInningsSummary(completed, 2)
+  assert.ok(inn2Done)
+  assert.equal(inn2Done.headline, 'Riverside XI won by 8 wickets')
+  assert.equal(inn2Done.highlights[2].kind, 'result')
+
+  assert.equal(buildInningsSummary(facts, 9), null)
+
+  let mode: 'valid' | 'hallucinate' | 'wrongCount' | 'error' = 'valid'
+  const summaryService = createInningsSummaryService(
+    { async getMatchFacts(id) { return id === 'demo' ? facts : null } },
+    {
+      name: 'mock-ai',
+      configured: true,
+      async generateCommentary() { return '' },
+      async answerMatchQuestion() { return '' },
+      async summarizeInnings() {
+        if (mode === 'error') throw new Error('timeout')
+        if (mode === 'wrongCount') return ['Only one line']
+        if (mode === 'hallucinate') return ['Yash scored 99 runs.', 'Rohan took 5 wickets.', 'Target is 49.']
+        return ['Yash Verma leads with 16 runs.', 'Rohan Das has 1/12 in 1.0 overs.', 'Target is 49 with 22 balls left.']
+      },
+    },
+  )
+
+  const aiOk = await summaryService.getSummary({ matchId: 'demo', inningsNumber: 2, rateLimitKey: 's1' })
+  assert.equal(aiOk.source, 'ai')
+  assert.match(aiOk.highlights[0].detail, /Yash Verma leads with 16/)
+
+  mode = 'hallucinate'
+  const aiHalluc = await summaryService.getSummary({ matchId: 'demo', inningsNumber: 2, rateLimitKey: 's2' })
+  assert.equal(aiHalluc.source, 'computed')
+
+  mode = 'wrongCount'
+  assert.equal((await summaryService.getSummary({ matchId: 'demo', inningsNumber: 2, rateLimitKey: 's3' })).source, 'computed')
+
+  mode = 'error'
+  assert.equal((await summaryService.getSummary({ matchId: 'demo', inningsNumber: 2, rateLimitKey: 's4' })).source, 'computed')
+
+  await assert.rejects(
+    summaryService.getSummary({ matchId: 'missing', rateLimitKey: 's5' }),
+    (error: unknown) => error instanceof AppError && error.statusCode === 404,
+  )
+  await assert.rejects(
+    summaryService.getSummary({ matchId: 'demo', inningsNumber: 7, rateLimitKey: 's6' }),
+    (error: unknown) => error instanceof AppError && error.statusCode === 404,
   )
 })

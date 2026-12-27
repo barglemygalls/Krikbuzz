@@ -6,6 +6,7 @@ import { buildApp } from '../src/app.js'
 import type { AppConfig } from '../src/config.js'
 import { createMatchService } from '../src/modules/matches/match.service.js'
 import { RealtimeHub, type ReplaySource } from '../src/modules/realtime/realtime-hub.js'
+import { createMultiInstanceBridge, type PubSubClient } from '../src/modules/realtime/pubsub-bridge.js'
 
 const config: AppConfig = {
   NODE_ENV: 'test', DATABASE_URL: 'postgresql://test:test@localhost/test',
@@ -241,4 +242,44 @@ test('publishReset broadcasts only to same-match clients, resets sequence cursor
   demoSocket.close(); otherSocket.close()
   await waitFor(() => hub.connectedCount === 0)
   hub.close(); await app.close()
+})
+
+test('multi-instance pubsub bridge fans out events and resets across nodes without self-echo', async () => {
+  const listeners = new Map<string, Set<(msg: string) => void>>()
+  const makeBusClient = (): PubSubClient => ({
+    async publish(channel, message) {
+      for (const listener of listeners.get(channel) ?? []) listener(message)
+    },
+    async subscribe(channel, listener) {
+      const set = listeners.get(channel) ?? new Set()
+      set.add(listener)
+      listeners.set(channel, set)
+    },
+    async unsubscribe(channel) { listeners.delete(channel) },
+  })
+
+  const receivedA: string[] = []
+  const receivedB: string[] = []
+  const resetsB: Array<{ matchId: string; generation: number }> = []
+  const bridgeA = createMultiInstanceBridge(
+    { publish(event) { receivedA.push(event.type === 'ball' ? `ball:${event.seq}` : event.eventId); return 1 }, publishReset() { return 1 } },
+    makeBusClient(),
+    { instanceId: 'node-a' },
+  )
+  const bridgeB = createMultiInstanceBridge(
+    { publish(event) { receivedB.push(event.type === 'ball' ? `ball:${event.seq}` : event.eventId); return 1 }, publishReset(matchId, generation) { resetsB.push({ matchId, generation }); return 1 } },
+    makeBusClient(),
+    { instanceId: 'node-b' },
+  )
+  await bridgeA.start()
+  await bridgeB.start()
+
+  assert.equal(bridgeA.publish(ball('demo', 1)), 1)
+  bridgeA.publishReset('demo', 2)
+  assert.deepEqual(receivedA, ['ball:1'])
+  assert.deepEqual(receivedB, ['ball:1'])
+  assert.deepEqual(resetsB, [{ matchId: 'demo', generation: 2 }])
+
+  await bridgeA.stop()
+  await bridgeB.stop()
 })

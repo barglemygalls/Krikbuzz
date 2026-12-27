@@ -1,4 +1,4 @@
-import type { InningsScorecard } from '../../../../shared/match-contract.js'
+import type { InningsHighlight, InningsScorecard, InningsSummaryResponse } from '../../../../shared/match-contract.js'
 
 export interface ExtrasBreakdown {
   wides: number
@@ -286,5 +286,86 @@ export function answerQuestionFromFacts(question: string, facts: MatchFacts): Co
   return {
     answer: 'I can only answer factual questions grounded in recorded match data (score, wickets, overs, run rate, target, top scorer, bowling figures, extras, current batters, or recent deliveries). That specific question cannot be answered reliably from the stored data.',
     dataAvailable: false,
+  }
+}
+
+export function buildInningsSummary(facts: MatchFacts, requestedInnings?: number): InningsSummaryResponse | null {
+  const innings = requestedInnings === undefined
+    ? activeInnings(facts)
+    : facts.innings.find((item) => item.inningsNumber === requestedInnings)
+  if (!innings) return null
+
+  const battingTeam = teamName(facts, innings.battingTeamId)
+  const bowlingTeam = teamName(facts, innings.bowlingTeamId)
+  const score = `${innings.runs}/${innings.wickets}`
+  const overs = innings.overs
+  const extras = facts.extrasByInnings[innings.inningsNumber] ?? { wides: 0, noBalls: 0, byes: 0, legByes: 0, total: 0 }
+
+  const leaders = topBatters(innings)
+  const battingHighlight: InningsHighlight = leaders.length > 0
+    ? {
+        kind: 'batting',
+        title: leaders.length > 1 ? 'Top scorers' : 'Leading batter',
+        detail: `${leaders.map((b) => `${b.name} ${b.runs} (${b.ballsFaced}b, ${b.fours}×4, ${b.sixes}×6, SR ${b.strikeRate.toFixed(1)})`).join(' and ')}.`,
+      }
+    : {
+        kind: 'batting',
+        title: 'Batting underway',
+        detail: `No batting figures recorded yet for ${battingTeam} in Innings ${innings.inningsNumber}.`,
+      }
+
+  const bowlers = topBowlers(innings)
+  const bowlingHighlight: InningsHighlight = bowlers.length > 0
+    ? {
+        kind: 'bowling',
+        title: Math.max(...bowlers.map((b) => b.wickets)) > 0 ? 'Strike bowler' : 'Tightest spell',
+        detail: `${bowlers.map((b) => `${b.name} ${b.wickets}/${b.runsConceded} in ${b.overs} ov (econ ${b.economy.toFixed(2)})`).join(' and ')}.`,
+      }
+    : {
+        kind: 'bowling',
+        title: 'Bowling attack',
+        detail: `No bowling figures recorded yet for ${bowlingTeam} in Innings ${innings.inningsNumber}.`,
+      }
+
+  const totalFours = innings.batters.reduce((sum, b) => sum + b.fours, 0)
+  const totalSixes = innings.batters.reduce((sum, b) => sum + b.sixes, 0)
+  let thirdHighlight: InningsHighlight
+  if (facts.resultText && innings.inningsNumber >= 2) {
+    thirdHighlight = {
+      kind: 'result',
+      title: 'Match result',
+      detail: `${facts.resultText}. ${battingTeam} finished on ${score} in ${overs} overs (${totalFours} fours, ${totalSixes} sixes, ${extras.total} extras).`,
+    }
+  } else if (innings.target !== undefined) {
+    const runsNeeded = Math.max(0, innings.target - innings.runs)
+    const ballsRemaining = Math.max(0, facts.maxOvers * 6 - innings.legalBalls)
+    const reqRate = ballsRemaining > 0 ? ((runsNeeded * 6) / ballsRemaining).toFixed(2) : '—'
+    thirdHighlight = {
+      kind: 'momentum',
+      title: 'Chase equation',
+      detail: `Target ${innings.target}. ${runsNeeded} runs needed from ${ballsRemaining} legal balls (RRR ${reqRate}). Boundaries: ${totalFours}×4, ${totalSixes}×6.`,
+    }
+  } else {
+    thirdHighlight = {
+      kind: 'extras',
+      title: 'Tempo & extras',
+      detail: `Run rate ${innings.runRate.toFixed(2)} with ${totalFours} fours and ${totalSixes} sixes. Extras: ${extras.total} (${extras.wides} wd, ${extras.noBalls} nb, ${extras.byes} b, ${extras.legByes} lb).`,
+    }
+  }
+
+  const headline = facts.resultText && innings.inningsNumber >= 2
+    ? facts.resultText
+    : `${battingTeam} ${score} after ${overs} overs`
+
+  return {
+    matchId: facts.matchId,
+    inningsNumber: innings.inningsNumber,
+    battingTeam,
+    bowlingTeam,
+    score,
+    overs,
+    source: 'computed',
+    headline,
+    highlights: [battingHighlight, bowlingHighlight, thirdHighlight],
   }
 }

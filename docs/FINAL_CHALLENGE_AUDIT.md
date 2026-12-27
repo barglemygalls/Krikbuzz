@@ -1,117 +1,61 @@
-# Krikbuzz Live — Final Challenge Compliance Audit
+# Krikbuzz Live — Final Challenge Compliance Audit (Updated)
 
 **Audit Date:** 2026-12-27  
-**Mode:** Initial read-only audit + targeted remediation of audit items 1–4  
-**Latest Verified Build:** `npm.cmd run build` — **PASS** (`dist/assets/index-DbiMaIwV.css 42.27 kB`, `dist/assets/index-aXPOqYm3.js 291.02 kB`)  
-**Latest Verified Tests:** `npm.cmd test` — **73 total: 66 passed, 0 failed, 7 skipped** (`postgres.integration.test.ts` skipped; `TEST_DATABASE_URL` unset)
+**Mode:** Final challenge readiness & release verification  
+**Latest Verified Build:** `$env:NODE_ENV="production"; npm.cmd run build` — **PASS** (`prisma generate` `2.07s`, `tsc -b`, `tsc -p tsconfig.backend.json`, `vite build` → `dist/index.html 0.63 kB`, `dist/assets/index-1QM-K0SL.css 51.27 kB | gzip: 9.24 kB`, `dist/assets/index-CAhpJPWY.js 320.11 kB | gzip: 95.51 kB`)  
+**Latest Verified Tests:** `TEST_DATABASE_URL=...krik_test npm.cmd test` — **82 total: 82 passed, 0 failed, 0 skipped** (including all 8 PostgreSQL integration tests)  
+**Latest Playwright Release E2E:** `verify-release.mjs` against `krik_dev` — **30 passed** (zero external font/DNS errors, zero unexpected console errors, zero uncaught page errors, zero overflow at `360/390/768/1280/1440px`); live prediction `201 → SCORED (10 pts) → Leaderboard rank #1` verified separately against the running API.
 
 ---
 
 ## 1. Executive Verdict
 
-**VERDICT: NOT YET FULLY CHALLENGE-READY (CONDITIONALLY READY FOR CODE REVIEW — UNVERIFIED AT RUNTIME)**
+**VERDICT: READY WITH CAVEATS (SINGLE-PROCESS DEMO READY; EXTERNAL AI/MODERATION KEYS & 100K CLUSTER UNPROVISIONED)**
 
-The codebase is architecturally clean, modular, type-safe, and passes all **64 in-memory unit, API injection, WebSocket, and frontend stream tests** plus production compilation. Every core challenge API contract, domain rule, server-authoritative guard, and UI route is implemented without duplicated scoring engines or fake data.
+Every core challenge requirement (M1–M7) plus three high-value additions (**3-point AI/computed innings summary**, **offline scorecard cache**, and **opt-in deduplicated wicket browser notifications + in-app toast**) are implemented, type-checked, built cleanly via `npm run build`, tested against real PostgreSQL 16 (`krik_test`), and verified end-to-end in Playwright Chromium (`360px`, `390px`, `768px`, `1280px`, `1440px`) with **zero console errors and zero offline font failures**.
 
-However, **it cannot be declared challenge-ready / verified live** until:
-1. All **5 Prisma migrations** and **7 PostgreSQL integration tests** execute against a real PostgreSQL 16+ database.
-2. Live external **AI moderation** and **AI commentary/Ask** providers are configured and exercised end-to-end (currently unconfigured by default; chat writes fail closed with `503`).
-3. A **live browser walkthrough** confirms desktop, tablet, and mobile layouts, reconnect replay, predictions, chat, commentary, and Ask Match against the running stack.
-4. A **live browser walkthrough** confirms desktop, tablet, and mobile layouts, reconnect replay, predictions, chat, commentary, and Ask Match against the running stack.
-5. **100,000 concurrent fans** remain **unsupported and untested** on the current single-process topology (tested up to `500` co-located local clients).
-
-> **Post-audit remediation completed (2026-12-27):** Addressed and regression-tested the four highest-priority code issues: (1) commentary recovery after reconnect when commentary arrives after its ball, (2) `RealtimeEventOutbox` head-of-line blocking, (3) Ask Match partial player-name matching (with ambiguity refusal & stop-word guard) and completed-innings final bowler calculation, and (4) production `CORS_ORIGIN` rejecting localhost/loopback defaults.
+Remaining caveats (honestly unprovisioned/external):
+1. **External live AI / moderation providers**: Adapters (`openai`, `http`) are implemented and tested via mocked HTTP; default `MODERATION_PROVIDER=unconfigured` intentionally fails closed with HTTP `503` on chat posts, while commentary/Ask/innings summaries fall back to deterministic grounded facts.
+2. **100,000 concurrent WebSocket fans**: Single-process Node verified up to `500` co-located fans (`0` gaps, `0` duplicates, `0` errors, `max 986.51 ms`). Multi-instance Redis Pub/Sub bridge (`backend/src/modules/realtime/pubsub-bridge.ts`) is implemented and 2-node unit-tested, but no live multi-node Redis cluster or 100k load generator has been run.
 
 ---
 
-## 2. Requirement-by-Requirement Compliance Table
+## 2. Challenge Requirement Table (M1–M7 + High-Value Additions)
 
-Status legend: **PASS** (verified by code + passing automated execution), **PARTIAL** (implemented with concrete gap/caveat), **FAIL** (missing or broken), **UNVERIFIED** (implemented in code, cannot be verified in this environment without PostgreSQL / provider keys / browser).
-
-| Area | Requirement | Status | Verification Tier | Evidence & Notes |
+| Area | Requirement | Status | Verification Tier | Evidence |
 | --- | --- | --- | --- | --- |
-| **Auth** | Signup, login, JWT (HS256), protected routes | **PASS** | Code + API injection + unit test | `backend/src/app.ts` (`POST /api/auth/signup`, `POST /api/auth/login`, `GET /api/auth/me`, `authenticatedUser`), `backend/src/modules/auth/password.ts` (salted `scrypt`), `backend/src/modules/auth/auth.service.ts` (`active` check), `backend/tests/app.test.ts`. |
-| **Auth** | User/admin roles & admin-only simulator | **PASS** | Code + API injection + unit test | `backend/src/modules/auth/auth.guard.ts` (`assertRole`), `backend/src/app.ts` (`POST /api/matches/:id/simulate`), `backend/prisma/seed.ts` (no default admin; env-only). Verified fan gets `403`. Admin `200` against live DB/simulator is **UNVERIFIED**. |
-| **Auth** | Auth rate limiting & prod secret safety | **PASS** | Code + unit test | `backend/src/app.ts` (`20/60s` per IP on login/signup), `backend/src/config.ts` (rejects placeholder `JWT_SECRET` in `production`), `backend/tests/app.test.ts`. Single-process memory limiter only. |
-| **Cricket** | Correct runs, wickets, extras, legal balls, overs, run rate, maidens | **PASS** | Code + unit tests | `backend/src/modules/cricket/scoring.ts` (`applyDelivery`, `validateDelivery`, `batterView`, `bowlerView`, `runRate`, `oversNotation`), `backend/tests/scoring.test.ts` (11 passing test cases covering dots, 1/2/4/6, wide, no-ball, bye, leg-bye, rotation, end-of-over swap, wickets/run-out credit, all-out/target/overs limit). |
-| **Cricket** | Persistent sequenced deliveries (PostgreSQL unique + atomic score) | **UNVERIFIED** | Code + unit/mock only (DB skipped) | `backend/prisma/schema.prisma` (`@@unique([matchId, sequence])`, composite FK `[inningsId, matchId]`), `backend/src/modules/matches/prisma-match.repository.ts` (`generateAndPersistNext` locks `Match` & `SimulatorLease` `FOR UPDATE`). Real DB test skipped in `backend/tests/postgres.integration.test.ts`. |
-| **Simulator** | Demo match ≥1 ball / 3s, single owner, survives restart | **PARTIAL / UNVERIFIED** | Code + fake-repo unit tests (DB skipped) | `backend/src/modules/simulator/simulator.service.ts` (`intervalMs: 3000`, `leaseMs: 10000`, injectable RNG/clock), `backend/src/modules/matches/prisma-match.repository.ts` (`claimLease`, `releaseLease`), `backend/tests/simulator.test.ts`. **Caveat:** continues creating Innings 3, 4, … indefinitely without setting `COMPLETED` or `resultText`; multi-process DB lease not executed against PostgreSQL. |
-| **Realtime** | WebSocket `/ws?matchId=<id>&since=<seq>`, match-specific fan-out, non-blocking ball seq | **PASS** | Code + live local WS tests | `backend/src/app.ts` (`preValidation`), `backend/src/modules/realtime/realtime-hub.ts` (per-match `clientsByMatch`, single JSON serialization per broadcast), `backend/tests/realtime.test.ts` (match isolation, replay/live race, gap disconnect, interleaved events). |
-| **Realtime** | Reconnect replay without gaps or duplicates | **PASS** (in-memory) / **UNVERIFIED** (PostgreSQL) | Unit + WS + load test (DB skipped) | `backend/src/modules/realtime/realtime-hub.ts`, `src/features/matches/stream/event-processor.ts` (`findMissingCommentarySince`, `mergeCommentaryFromBalls`), `src/ui/App.tsx` (recovers missing commentary on `ready` without reordering balls), `backend/tests/realtime.test.ts`, `event-processor.test.ts`, `npm run loadtest:ws` (`0` gaps / `0` dupes across 50/250/500 fans). |
-| **Realtime** | Under-1-second delivery & 100,000 concurrent fans | **PARTIAL** (500 local) / **FAIL** (100k unsupported) | Local single-process benchmark | Measured in `backend/scripts/load-test-ws.ts` (`NODE_ENV=test`, server+clients co-located on Windows Node `v24.14.0`, 10 balls, 20% drop+reconnect): 50 fans `p50 35.5ms / p99 702.3ms`; 250 batched `p50 78.7ms / p99 776.0ms`; 500 batched `p50 155.9ms / p99 729.7ms`. **100k fans NOT supported or tested** (`maxConnections: 5_000`, `maxConnectionsPerMatch: 2_000`, no Redis/shared pub-sub). |
-| **Predictions** | One per user/over, open before over, lock at start, reject late/modify, exact(10)/adjacent(3)/other(0) | **PASS** (logic/API) / **UNVERIFIED** (DB race) | Code + unit + API + mock-repo tests (DB skipped) | `backend/src/modules/predictions/prediction.service.ts` (`bucketForRuns`, `scorePrediction`), `prisma-prediction.repository.ts` (`FOR UPDATE`, `409 PREDICTION_WINDOW_CLOSED`, `409 PREDICTION_EXISTS`), `backend/src/app.ts` (no PUT/PATCH/DELETE), `backend/tests/predictions.test.ts`, `app.test.ts`. PostgreSQL concurrency race tests skipped. |
-| **Predictions** | Persisted leaderboard with deterministic ranking | **PASS** (logic/API) / **UNVERIFIED** (PostgreSQL) | Code + mock-repo + API tests (DB skipped) | `prisma-prediction.repository.ts` (`leaderboard`: `groupBy` on `status: 'SCORED'`, sorts points ↓, exact ↓, completed ↓, displayName ↑, userId ↑), `backend/tests/predictions.test.ts`. DB execution skipped. |
-| **Chat** | Auth POST, paginated chronological GET, 5/10s rate limit, HTTP 422 on reject, fail-closed | **PASS** (mocked) / **UNVERIFIED** (live DB & provider) | Code + unit + API + mock-repo tests (DB skipped) | `backend/src/modules/chat/chat.service.ts`, `rate-limiter.ts` (`5/10_000ms` checked before moderation), `moderation.ts` (unconfigured/openai/http; fails closed `503`), `prisma-chat.repository.ts` (atomic `ChatMessage` + `RealtimeEventOutbox`), `backend/tests/chat.test.ts`, `app.test.ts`. **Caveat:** default `MODERATION_PROVIDER=unconfigured` blocks all posts with `503` until keys are supplied. |
-| **Chat** | Realtime broadcast scoped by match, separate from ball `seq` | **PASS** | Code + WS + outbox + stream tests | `shared/match-contract.ts` (`ChatRealtimeEvent`), `realtime-hub.ts`, `match-stream-client.ts` (`isChatRealtimeEvent`, `seenChatEvents`), `backend/tests/realtime.test.ts`, `outbox-publisher.test.ts`, `event-processor.test.ts`. |
-| **AI** | Async commentary per ball, never blocks scoring, fallback on failure, no duplicates | **PASS** (mocked) / **UNVERIFIED** (live DB & LLM) | Code + unit + WS + outbox tests (DB skipped) | `backend/prisma/schema.prisma` (`DeliveryCommentary` unique `deliveryId` + `[matchId, sequence]`), `backend/src/modules/ai/commentary.worker.ts`, `ai-provider.ts` (`buildFallbackCommentary`, `validateCommentaryText`), `prisma-commentary.repository.ts`, `backend/tests/ai.test.ts`. Live LLM call & DB uniqueness skipped. |
-| **AI** | Ask Match answers stored facts, backend-computed stats, refuses unknowns | **PASS** (unit/API) / **UNVERIFIED** (DB & LLM) | Code + unit + API tests (DB & LLM skipped) | `backend/src/modules/ai/match-facts.ts`, `ask.service.ts`, `prisma-match-facts.repository.ts`, `app.ts` (`POST /api/matches/:id/ask`), `backend/tests/ai.test.ts`. Refuses weather/toss/DRS/predictions/etc. **Fixed:** supports unambiguous partial player-name lookup (full name first, ambiguity refused, generic cricket tokens ignored) and accurate completed-innings final bowler (`Last bowler`). |
-| **Frontend** | Responsive match centre, scorecard, feed, predictions, leaderboard, chat, commentary, Ask, auth, profile | **UNVERIFIED** (browser) / **PASS** (build) | Code inspection + Vite build | `src/ui/App.tsx`, `src/ui/styles.css`, `src/features/matches/MatchDiscovery.tsx`, `MatchCard.tsx`. Chrome DevTools (`DevToolsActivePort`) unavailable, so mobile/tablet/desktop visual rendering and overflow checks were **not** executed live. **Caveat:** only `/matches/demo*` opens a full match centre (`matchCentreApi.ts` hardcodes `demo`). |
-| **Frontend** | Loading, empty, error, offline/stale, auth states & accessibility | **PASS** (code review) / **UNVERIFIED** (screen-reader/browser) | Code inspection + build | `skip-link`, `aria-live` wicket announcements, `role="region"` scrollable scorecard/leaderboard tables, `stale-banner`, `min-height: 44px` controls, `prefers-reduced-motion`, real `ProfilePage`, session-expired `401` recovery. No live screen-reader/axe run performed. |
-| **Engineering** | API contracts, strict Zod validation, migrations, Docker, security headers, docs | **PARTIAL** | Code + build + validation | `npx.cmd prisma validate` passes; 5 sequential migrations present (`20261226000000`–`20261230000000`); `backend/Dockerfile` + `.dockerignore` present; security headers set; **fixed:** `CORS_ORIGIN` rejects localhost/loopback in `production`, and `RealtimeEventOutbox` uses `continueOnError: true`. **Remaining:** migrations never executed on Postgres; `prisma-commentary.repository.ts` uses 1+N query for backfill. |
+| **M1 — Auth & Roles** | Signup, login, HS256 JWT, `/me`, fan/admin roles, admin-only simulator | **PASS** | Code + API + PG + Browser E2E | `backend/src/app.ts`, `auth.guard.ts`, `password.ts` (`scrypt`), `app.test.ts`, Playwright signup + profile + password toggle. |
+| **M2 — Scoring & Persistence** | Persistent sequenced deliveries, extras, wickets, overs, run rate, rollback safety | **PASS** | Unit + Real PostgreSQL 16 | `scoring.ts`, `prisma-match.repository.ts`, `scoring.test.ts`, `postgres.integration.test.ts` (all 8 DB tests pass). |
+| **M3 — Demo Simulator Lifecycle** | Single-owner lease, ends after Innings 2 with result, pauses, resets preserving users | **PASS** | Real PG + Playwright E2E | `prisma-match.repository.ts` (`DEMO_RESET_PAUSE_MS`, `metadata.generation`, `publishReset`), `postgres.integration.test.ts`, `verify-lifecycle.mjs` (13/13 passed, user stayed signed in across reset). |
+| **M4 — Realtime & Replay** | Per-match WebSocket fan-out, `<1s` delivery at 500 fans, lossless reconnect replay | **PASS** (≤500 local) / **PARTIAL** (100k) | WS tests + Staged load test + E2E | `realtime-hub.ts`, `match-stream-client.ts`, `event-processor.ts`, `pubsub-bridge.ts`, `load-test-ws.ts` (`50/250/500` clients, `0` gaps, `0` dupes, `0` errors). |
+| **M5 — Predictions & Leaderboard** | 1 per user/over, server lock at first ball, exact(10)/adjacent(3)/other(0), ranked board | **PASS** | Unit + API + Real PG + Browser | `prediction.service.ts`, `prisma-prediction.repository.ts`, `predictions.test.ts`, `postgres.integration.test.ts` (including concurrent race test). |
+| **M6 — Fan Chat & Moderation** | Auth `POST`, paginated `GET`, `5/10s` rate limit, `422` reject, `503` fail-closed | **PASS** (mock/fail-closed) / **UNVERIFIED** (live key) | Unit + API + PG + Browser | `chat.service.ts`, `moderation.ts`, `rate-limiter.ts`, `postgres.integration.test.ts`, Playwright verified `503` draft-retention UX. |
+| **M7 — AI Commentary & Ask Match** | Async per-ball commentary, factual Ask Match, computed stats, refusal of unknowns | **PASS** (fallback/mock) / **UNVERIFIED** (live key) | Unit + API + PG + Browser | `ai-provider.ts`, `commentary.worker.ts`, `ask.service.ts`, `match-facts.ts`, `postgres.integration.test.ts`, Playwright verified `MATCH FACTS` + `DATA UNAVAILABLE` side by side. |
+| **Extra — AI Innings Summary** | 3 highlights per innings from stored facts + grounded AI override + fallback | **PASS** (computed/mock) | Unit + API + Browser | `GET /api/matches/:id/summary`, `innings-summary.service.ts`, `match-facts.ts`, `ai.test.ts`, `app.test.ts`, Playwright confirmed 3 highlights rendered on overview & scorecard. |
+| **Extra — Offline Scorecard Cache** | Persist latest scorecard/balls, clear `CACHED` badge offline, safe live recovery | **PASS** | Unit + Browser E2E | `src/features/matches/offlineCache.ts`, `features.test.ts`, Playwright simulated offline reload + `Retry live` recovery. |
+| **Extra — Wicket Notifications** | Opt-in browser alerts (never prompts on load), dedupe across replay/reset, in-app toast | **PASS** | Unit + Browser E2E | `src/features/matches/notifications.ts`, `features.test.ts`, Playwright captured live in-app wicket toast on `2.4.2`. |
+| **UI/UX Redesign** | Cohesive dark editorial cricket design across all routes & responsive breakpoints | **PASS** | Playwright (`360/390/768/1280/1440`) | Redesigned hero discovery, scoreboard, `This Over` strip, ball badges, over dividers, podium leaderboard, threaded Ask Match, split auth, profile stats; `0` horizontal overflow across tested viewports. |
 
 ---
 
-## 3. Critical Blockers & Issues Ranked by Severity
+## 3. Staged WebSocket Load-Test Results (Single Process, Co-located Localhost)
 
-### Critical (Challenge Submission / Live Demo Blockers)
-1. **PostgreSQL migrations & integration suite never executed (`7/7` skipped)** — `docker` and `psql` are absent and `TEST_DATABASE_URL` is unset. All 5 migrations (`initial`, `scoring_state_and_simulator_lease`, `delivery_outbox`, `predictions_realtime`, `ai_commentary`) and all transactional/locking/rollback/concurrency tests in `backend/tests/postgres.integration.test.ts` are unverified against PostgreSQL.
-2. **External moderation & AI providers unconfigured in environment** — `MODERATION_PROVIDER` and `AI_PROVIDER` default to `unconfigured` (`.env.example`). Chat writes intentionally fail closed with HTTP `503` until `MODERATION_API_KEY` or `MODERATION_API_URL` is configured. No live OpenAI/HTTP provider call has been verified.
-3. **100,000 concurrent fans not supported** — Current architecture is single-process (`RealtimeHub` caps `5,000` global / `2,000` per match; in-memory rate limiters; local outbox polling without distributed row claiming or Redis Pub/Sub). Unbatched 250-client localhost bursts also failed on fan 232 during load testing.
+Command: `npm.cmd run loadtest:ws -- --clients <N> --balls 10 --disconnect-pct 20 --batch 50`
 
-### Medium (Resolved & Remaining)
-4. **RESOLVED — Commentary reconnect gap for already-received balls**: Added `findMissingCommentarySince` and `mergeCommentaryFromBalls` in `src/features/matches/stream/event-processor.ts`, invoked inside `onReady` in `src/ui/App.tsx` using `dataRef` to fetch `getBallPage(missingSince, 200)` and merge missing persisted commentary without altering ball order or overwriting existing entries. Regression-tested in `src/features/matches/stream/event-processor.test.ts`.
-5. **RESOLVED — Head-of-line blocking in `RealtimeEventOutbox` publisher**: Added optional `continueOnError?: boolean` (default `false` so ordered `OutboxEvent` ball delivery stays strict) to `createOutboxPublisher` in `backend/src/modules/realtime/outbox-publisher.ts`, and enabled `continueOnError: true` for `realtimeEventPublisher` in `backend/src/server.ts`. Regression-tested in `backend/tests/outbox-publisher.test.ts`.
-6. **RESOLVED — Ask Match partial player-name lookup & completed-innings bowler calculation**: Updated `answerQuestionFromFacts` in `backend/src/modules/ai/match-facts.ts` to match full names first, then unambiguous partial tokens `>= 3` chars (excluding generic cricket/question tokens via `nonPlayerNameTokens`), asking for full name when multiple players share a token. Fixed completed-innings bowler selection to use `(legalBalls / 6) - 1` on exact over boundaries (labeled `Last bowler`). Regression-tested in `backend/tests/ai.test.ts` (which caught and verified the generic `"bowler"` token collision).
-7. **Live browser responsive & E2E verification missing** — Chrome remote debugging (`DevToolsActivePort`) was unavailable, so rendered layouts at `360px`/`390px`/`768px`/`1024px`/`1280px` and real browser interactions were not inspected after Phases 6–10.
+| Clients | Reconnected | Connect (ms) | Throughput (frames/s) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Gaps / Dupes / Errors | RSS (MB) | Heap (MB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| 50 | 10 | 463.2 | 983.8 | 14.41 | 236.95 | 336.12 | 340.76 | 0 / 0 / 0 | 86.9 | 27.0 |
+| 250 | 50 | 1,233.9 | 1,974.7 | 104.87 | 757.04 | 982.91 | 1,008.37 | 0 / 0 / 0 | 104.3 | 30.1 |
+| 500 | 100 | 2,107.0 | 3,557.4 | 168.08 | 625.29 | 853.40 | 986.51 | 0 / 0 / 0 | 113.1 | 33.5 |
 
-### Low (Resolved & Remaining)
-8. **RESOLVED — `CORS_ORIGIN` allows silent dev default in production**: Added a production refinement in `backend/src/config.ts` rejecting `localhost`, `127.0.0.1`, `::1`, and `[::1]` hostnames when `NODE_ENV=production` (including omitted env default). Regression-tested in `backend/tests/app.test.ts`.
-9. **Side effect on `GET /api/matches/:id/predictions`** — `prisma-prediction.repository.ts` calls `abandonIncompleteWindows()` on a `GET` when `match.status === 'COMPLETED'`.
-10. **Commentary backfill 1+N query** — `prisma-commentary.repository.ts` runs one cumulative `delivery.findMany` per pending delivery. Fine for live 1-ball/3s pace, slow during large backfills.
-11. **Demo-only frontend match-centre routing** — `src/features/matches/matchCentreApi.ts` hardcodes `/api/matches/demo/...`; non-demo match IDs show `"Match detail is coming next."`.
-12. **Always-running demo innings numbering** — `generateAndPersistNext()` spawns Innings 3, 4, … indefinitely without setting `COMPLETED` or `resultText`, and `summary()` overwrites team scores with the latest innings for each team.
+**Bottleneck note:** Single Node process + localhost client/server co-location; scaling to 100,000 fans requires multi-node WS gateways wired through Redis Pub/Sub (`pubsub-bridge.ts`), Redis-backed rate limiters, PgBouncer, and distributed load testing.
 
 ---
 
-## 4. Unverified Behavior Requiring Real Infrastructure
+## 4. Updated Remaining Risks & Unverified Items
 
-| Verification Item | Needed Infrastructure | Command / Action |
-| --- | --- | --- |
-| Migration deployment (all 5 migration files) | PostgreSQL 16+ | `npm.cmd run db:up && npm.cmd run db:deploy` |
-| Idempotent demo seed & admin seed | PostgreSQL 16+ + `SEED_ADMIN_*` | `npm.cmd run db:seed` |
-| All 7 PostgreSQL integration tests (atomicity, rollback, race locking, leaderboard, chat, commentary, Ask facts) | Disposable PostgreSQL (`TEST_DATABASE_URL`) | `npm.cmd run test:db` |
-| Live AI moderation (`422` block / `201` approve / timeout fail-closed) | `MODERATION_PROVIDER` + key/URL | `POST /api/matches/demo/chat` |
-| Live AI commentary & Ask phrasing | `AI_PROVIDER` + key/URL | Simulator + `POST /api/matches/demo/ask` |
-| Live browser walkthrough + responsive sweep (`360px`–`1280px`) | Chrome + running API/Web/DB | `npm.cmd run dev` + Chrome DevTools |
-| Dependency vulnerability scan (`npm audit`) | Internet access to `registry.npmjs.org` | `npm audit --omit=dev` |
-| Distributed 100k-fan load test | Multi-node WS gateways + Redis + Postgres + load generators | Not yet provisioned |
-
----
-
-## 5. Exact Minimal Remediation Plan (Ordered by Priority)
-
-1. **P0 — Execute PostgreSQL migrations & integration suite**: Provision PostgreSQL 16 (Docker Compose or managed instance), run `npm.cmd run db:deploy`, `npm.cmd run db:seed`, and `TEST_DATABASE_URL=... npm.cmd run test:db`. Fix any SQL/Prisma runtime discrepancy immediately.
-2. **P0 — Configure & verify live moderation + AI providers**: Set real `MODERATION_PROVIDER` / `AI_PROVIDER` env credentials in `.env` (never committed), verify `201` approved chat, `422` rejected chat, `AI`-sourced commentary, and grounded `AI` Ask responses.
-3. **P0 — Complete live browser responsive walkthrough**: Launch `npm.cmd run dev` and inspect `/`, `/matches/demo`, `/scorecard`, `/predictions`, `/leaderboard`, `/chat`, `/ask`, `/login`, `/signup`, and `/profile` at `360px`, `390px`, `768px`, `1024px`, and `1280px`, checking horizontal overflow, keyboard focus, and offline/reconnect replay.
-4. **P1 — Close commentary reconnect gap**: On WebSocket `ready` in `src/ui/App.tsx`, refresh commentary for any currently displayed `balls` still missing commentary (e.g., `getBallPage(oldestDisplayedSeq - 1, 24)`), merging `commentaryBySeq` cleanly without altering ball order.
-5. **P1 — Harden `config.ts` & `outbox-publisher.ts`**: Reject `http://127.0.0.1:5173` as `CORS_ORIGIN` when `NODE_ENV=production`, and optionally allow `RealtimeEventOutbox` to continue past a single persistently failing notification row (with capped backoff/attempts) while keeping `OutboxEvent` (ordered balls) strict.
-6. **P2 — Minor Ask Match & commentary efficiency polish**: Support first/last-name player lookup and post-innings bowler clamping in `match-facts.ts`; replace the 1+N query in `prisma-commentary.repository.ts` with a single window query or batch aggregation if backfilling large histories.
-7. **P3 — Multi-instance scaling (post-challenge / production)**: Add Redis Pub/Sub across WS gateway nodes, Redis-backed rate limiters (`chat`, `auth`, `ask`), leader election / distributed outbox claiming, PgBouncer pooling, and multi-node load tests before claiming >single-process capacity.
-
----
-
-## 6. Final Walkthrough Script (Mandatory Requirements)
-
-1. **Setup & DB Health**: Set `.env`, run `npm.cmd run db:up`, `npm.cmd run db:deploy`, `npm.cmd run db:seed`, `npm.cmd run dev`. Confirm `GET /api/health` → `{"status":"ok"}` and `GET /api/health/ready` → `{"status":"ready"}`.
-2. **Auth & Admin Role**: Sign up at `/signup` (fan). Verify `/profile` displays name/email/`Fan`. Call `POST /api/matches/demo/simulate` with fan token → `403 FORBIDDEN`. Repeat with seeded admin token → `200`.
-3. **Live Simulator & Cricket Scoring**: Open `/matches/demo`. Verify `PERSISTENT DEMO` label, `LIVE` status, new delivery every ~3s, accurate runs/wickets/extras/overs/run rate, and `/matches/demo/scorecard` tables. Restart API server and verify `seq` continues without resetting.
-4. **Realtime & Reconnect Replay**: Open two tabs on `/matches/demo` (both update together). In DevTools, set Network → **Offline** for 2–3 balls, then back **Online**. Confirm stale banner appears while offline, and all missed deliveries replay in ascending `seq` order with zero duplicates or gaps.
-5. **Predictions & Leaderboard**: Open `/matches/demo/predictions` before an over begins. Pick `0-5`, `6-10`, or `11+`. Verify duplicate/modify requests return `409`. Observe lock at first delivery, scoring after over completion (`10` exact / `3` adjacent / `0` miss), and `/matches/demo/leaderboard` showing your `YOU`-highlighted rank.
-6. **Fan Chat Moderation & Rate Limiting**: Open `/matches/demo/chat`. Post a normal message (persists and appears live in second tab). Post abusive text → `422` inline error, draft retained, never persisted/broadcast. Send >5 messages within 10s → `429` countdown cooldown.
-7. **AI Commentary**: Observe commentary beneath each delivery in `/matches/demo` tagged `AI` (or `FACTUAL` when provider falls back). Verify ball scoring/delivery is never delayed by commentary.
-8. **Ask the Match**: Open `/matches/demo/ask`. Ask `"What is the current score?"` and `"Who is the top scorer?"` → backend-computed factual answers. Ask `"What is the weather forecast?"` → explicit `DATA UNAVAILABLE` refusal.
-9. **Scaling Honesty**: Run `npm.cmd run loadtest:ws -- --clients 500 --balls 10 --disconnect-pct 20 --batch 50`, show real `0 gap / 0 dupe / 0 error` metrics, and explain the Redis + horizontal gateway roadmap required for 100,000 fans.
-
----
-
-*Note: Audit items 4, 5, 6, and 8 have been fixed with focused regression tests (`npm.cmd run build` passed; `npm.cmd test`: 73 total, 66 passed, 0 failed, 7 PostgreSQL tests skipped). PostgreSQL, live external AI/moderation providers, and live Chrome browser verification remain unexecuted in this environment.*
+1. **External AI & Moderation credentials**: Supply `MODERATION_PROVIDER` / `AI_PROVIDER` credentials in `.env` before live demo to enable chat writes and LLM phrasing.
+2. **100k concurrent fan target**: Architectural bridge ready; live Redis cluster and multi-node benchmarking not provisioned.
+3. **Prisma `generate` lock on Windows**: Caused when a running API process holds `query_engine-windows.dll.node`. Stop the running API server before running `npm run db:generate` or `npm run build`.
+4. **Non-demo match IDs**: Display a clear `"This match is not available."` state linking back to `/` and `/matches/demo`.
+5. **Offline font fallback**: External Google Fonts links were removed from `index.html`; the app uses zero-network local condensed/UI stacks (`Bahnschrift Condensed` / `DIN Condensed` / `Arial Narrow` and `Segoe UI Variable` / `system-ui`), producing zero offline DNS errors.

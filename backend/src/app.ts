@@ -14,6 +14,7 @@ import type { PredictionService } from './modules/predictions/prediction.service
 import { RateLimitError, type ChatService } from './modules/chat/chat.service.js'
 import { createSlidingWindowRateLimiter } from './modules/chat/rate-limiter.js'
 import type { AskService } from './modules/ai/ask.service.js'
+import type { InningsSummaryService } from './modules/ai/innings-summary.service.js'
 
 export interface AppDependencies {
   matches: MatchService
@@ -25,6 +26,7 @@ export interface AppDependencies {
   predictions?: PredictionService
   chat?: ChatService
   ask?: AskService
+  inningsSummary?: InningsSummaryService
 }
 
 const idSchema = z.object({ id: z.string().trim().min(1).max(100) })
@@ -54,6 +56,9 @@ const chatQuerySchema = z.object({
 }).strict().refine((value) => !(value.before && value.after), 'before and after cannot be used together')
 const askSchema = z.object({
   question: z.string().trim().min(2, 'Question must be at least 2 characters.').max(300, 'Question must be 300 characters or fewer.').refine((value) => !value.includes('\u0000'), 'Question contains invalid control characters.'),
+}).strict()
+const summaryQuerySchema = z.object({
+  innings: z.string().regex(/^[1-9]\d*$/).optional().transform((value) => value === undefined ? undefined : Number(value)).refine((value) => value === undefined || Number.isSafeInteger(value), 'innings must be a positive integer'),
 }).strict()
 const websocketQuerySchema = z.object({ matchId: z.string().trim().min(1).max(100), since: z.string().regex(/^(0|[1-9]\d*)$/).optional().transform((value) => value === undefined ? 0 : Number(value)).refine(Number.isSafeInteger) }).strict()
 
@@ -227,6 +232,13 @@ export function buildApp(config: AppConfig, dependencies: AppDependencies, optio
     const body = parseInput(askSchema, request.body)
     const result = await dependencies.ask.ask({ matchId: id, question: body.question, rateLimitKey: `ask:${request.ip}` })
     return reply.send(result)
+  })
+  app.get('/api/matches/:id/summary', async (request, reply) => {
+    if (!dependencies.inningsSummary) throw new AppError(503, 'SUMMARY_UNAVAILABLE', 'Innings summary service is unavailable.')
+    const { id } = parseInput(idSchema, request.params)
+    const query = parseInput(summaryQuerySchema, request.query)
+    const summary = await dependencies.inningsSummary.getSummary({ matchId: id, inningsNumber: query.innings, rateLimitKey: `summary:${request.ip}` })
+    return reply.send(summary)
   })
   app.post('/api/matches/:id/simulate', async (request, reply) => {
     const { id } = parseInput(idSchema, request.params)

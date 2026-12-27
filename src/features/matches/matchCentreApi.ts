@@ -1,4 +1,4 @@
-import type { AskMatchResponse, BallDelivery, ChatHistoryResponse, ChatMessageRecord, LeaderboardEntry, MatchScore, PredictionBucket, PredictionWindowResponse, ScorecardResponse } from '../../../shared/match-contract'
+import type { AskMatchResponse, BallDelivery, ChatHistoryResponse, ChatMessageRecord, InningsSummaryResponse, LeaderboardEntry, MatchScore, PredictionBucket, PredictionWindowResponse, ScorecardResponse } from '../../../shared/match-contract'
 import type { MatchSummary } from './model'
 
 export interface MatchDetailResponse extends MatchSummary {
@@ -91,6 +91,11 @@ export async function getCurrentUser(token: string, signal?: AbortSignal): Promi
   if (!response.ok) throw await readApiError(response)
   const body = await response.json() as { user: AuthResponse['user'] }
   return body.user
+}
+
+export function getInningsSummary(innings?: number, signal?: AbortSignal): Promise<InningsSummaryResponse> {
+  const query = innings === undefined ? '' : `?innings=${innings}`
+  return getJson(`/api/matches/demo/summary${query}`, { signal })
 }
 
 export function getDemoMatch(signal?: AbortSignal): Promise<MatchDetailResponse> {

@@ -229,6 +229,24 @@ export interface AskMatchResponse {
   dataAvailable: boolean
 }
 
+export interface InningsHighlight {
+  kind: 'batting' | 'bowling' | 'momentum' | 'extras' | 'result'
+  title: string
+  detail: string
+}
+
+export interface InningsSummaryResponse {
+  matchId: string
+  inningsNumber: number
+  battingTeam: string
+  bowlingTeam: string
+  score: string
+  overs: string
+  source: 'ai' | 'computed'
+  headline: string
+  highlights: InningsHighlight[]
+}
+
 export type MatchStreamFrame = BallStreamEvent | StreamReadyEvent | MatchResetEvent | PredictionRealtimeEvent | ChatRealtimeEvent | BallCommentaryEvent
 
 export interface BallHistoryResponse {

@@ -17,6 +17,7 @@ import { createModerationProvider } from './modules/chat/moderation.js'
 import { PrismaChatRepository } from './modules/chat/prisma-chat.repository.js'
 import { createAiProvider } from './modules/ai/ai-provider.js'
 import { createAskService } from './modules/ai/ask.service.js'
+import { createInningsSummaryService } from './modules/ai/innings-summary.service.js'
 import { createCommentaryWorker } from './modules/ai/commentary.worker.js'
 import { PrismaCommentaryRepository } from './modules/ai/prisma-commentary.repository.js'
 import { PrismaMatchFactsRepository } from './modules/ai/prisma-match-facts.repository.js'
@@ -64,6 +65,7 @@ if (config.MODERATION_PROVIDER === 'unconfigured' || (config.MODERATION_PROVIDER
   console.warn('Chat moderation provider is not configured; chat submissions will fail closed with HTTP 503.')
 }
 
+const matchFactsRepository = new PrismaMatchFactsRepository(prisma)
 const app = buildApp(config, {
   matches: createMatchService(matchRepository),
   auth: createAuthService(userRepository),
@@ -72,7 +74,8 @@ const app = buildApp(config, {
   replaySource: matchRepository,
   predictions: createPredictionService(new PrismaPredictionRepository(prisma)),
   chat: createChatService(new PrismaChatRepository(prisma), moderationProvider),
-  ask: createAskService(new PrismaMatchFactsRepository(prisma), aiProvider),
+  ask: createAskService(matchFactsRepository, aiProvider),
+  inningsSummary: createInningsSummaryService(matchFactsRepository, aiProvider),
   checkDatabase: async () => { await prisma.$queryRaw`SELECT 1` },
 })
 

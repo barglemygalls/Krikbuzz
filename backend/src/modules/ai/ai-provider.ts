@@ -29,6 +29,7 @@ export interface AiProvider {
   readonly configured: boolean
   generateCommentary(context: DeliveryCommentaryContext): Promise<string>
   answerMatchQuestion(input: { question: string; factsSummary: string }): Promise<string>
+  summarizeInnings?(input: { factsSummary: string; inningsNumber: number }): Promise<string[]>
 }
 
 const openAiCompletionSchema = z.object({
@@ -184,6 +185,14 @@ export function createOpenAiProvider(options: {
       `Verified match facts:\n${input.factsSummary}\n\nQuestion: ${input.question}`,
       220,
     ),
+    summarizeInnings: async (input) => {
+      const raw = await complete(
+        'You write 3 concise factual cricket innings highlights grounded strictly in the provided facts. Output exactly 3 plain sentences separated by newlines with no bullets, numbering, or markdown. Never invent numbers or events.',
+        `Verified match facts:\n${input.factsSummary}\n\nWrite 3 crisp highlights for Innings ${input.inningsNumber}.`,
+        220,
+      )
+      return raw.split(/\r?\n/).map((line) => line.replace(/^[-*\d.)\s]+/, '').trim()).filter(Boolean).slice(0, 3)
+    },
   }
 }
 
@@ -218,6 +227,10 @@ export function createHttpAiProvider(options: {
     configured: true,
     generateCommentary: (context) => call({ task: 'commentary', context }),
     answerMatchQuestion: (input) => call({ task: 'ask', question: input.question, factsSummary: input.factsSummary }),
+    summarizeInnings: async (input) => {
+      const raw = await call({ task: 'summary', inningsNumber: input.inningsNumber, factsSummary: input.factsSummary })
+      return raw.split(/\r?\n/).map((line) => line.replace(/^[-*\d.)\s]+/, '').trim()).filter(Boolean).slice(0, 3)
+    },
   }
 }
 

@@ -13,6 +13,7 @@ import { createPredictionService, type SubmitPredictionInput } from '../src/modu
 import { createChatService } from '../src/modules/chat/chat.service.js'
 import { createSlidingWindowRateLimiter } from '../src/modules/chat/rate-limiter.js'
 import { createAskService } from '../src/modules/ai/ask.service.js'
+import { createInningsSummaryService } from '../src/modules/ai/innings-summary.service.js'
 import { createUnconfiguredAiProvider } from '../src/modules/ai/ai-provider.js'
 import type { ChatMessageRecord } from '../../shared/match-contract.js'
 
@@ -82,31 +83,30 @@ const predictions = createPredictionService({
   async submit(input) { if (input.matchId !== 'demo') throw new AppError(404, 'MATCH_NOT_FOUND', 'Match not found.'); if (predictionLocked) throw new AppError(409, 'PREDICTION_WINDOW_CLOSED', 'This prediction window is locked.'); if (submitted) throw new AppError(409, 'PREDICTION_EXISTS', 'You already submitted a prediction for this over.'); submitted = input; return { matchId: input.matchId, innings: input.innings, over: input.over, status: 'OPEN', participationCount: 1, ownPrediction: { id: 'prediction-1', innings: input.innings, over: input.over, bucket: input.bucket, status: 'OPEN', submittedAt: '2026-12-29T00:00:00.000Z' } } },
   async leaderboard(matchId) { return matchId === 'demo' ? [{ rank: 1, userId: user.id, displayName: user.name, points: 10, correctPredictions: 1, completedPredictions: 1 }] : null },
 })
-const ask = createAskService(
-  {
-    async getMatchFacts(id) {
-      if (id !== 'demo') return null
-      return {
-        matchId: 'demo',
-        title: 'Demo match',
-        status: 'live',
-        isDemo: true,
-        maxOvers: 5,
-        currentInnings: 1,
-        teams: [{ id: 'a', name: 'Demo Side A' }, { id: 'b', name: 'Demo Side B' }],
-        innings: [{
-          inningsNumber: 1, battingTeamId: 'a', bowlingTeamId: 'b', runs: 14, wickets: 1, legalBalls: 6, overs: '1.0', runRate: 14, status: 'inProgress', strikerId: null, nonStrikerId: null, batters: [], bowlers: [],
-        }],
-        deliveryCount: 6,
-        extrasByInnings: { 1: { wides: 1, noBalls: 0, byes: 0, legByes: 0, total: 1 } },
-        recentBalls: [],
-        playerNames: new Map(),
-      }
-    },
+const matchFactsRepo = {
+  async getMatchFacts(id: string) {
+    if (id !== 'demo') return null
+    return {
+      matchId: 'demo',
+      title: 'Demo match',
+      status: 'live' as const,
+      isDemo: true,
+      maxOvers: 5,
+      currentInnings: 1,
+      teams: [{ id: 'a', name: 'Demo Side A' }, { id: 'b', name: 'Demo Side B' }],
+      innings: [{
+        inningsNumber: 1, battingTeamId: 'a', bowlingTeamId: 'b', runs: 14, wickets: 1, legalBalls: 6, overs: '1.0', runRate: 14, status: 'inProgress' as const, strikerId: null, nonStrikerId: null, batters: [], bowlers: [],
+      }],
+      deliveryCount: 6,
+      extrasByInnings: { 1: { wides: 1, noBalls: 0, byes: 0, legByes: 0, total: 1 } },
+      recentBalls: [],
+      playerNames: new Map<string, string>(),
+    }
   },
-  createUnconfiguredAiProvider(),
-)
-const app = buildApp(config, { matches, auth, predictions, chat, ask, checkDatabase: async () => { if (!ready) throw new Error('offline') } })
+}
+const ask = createAskService(matchFactsRepo, createUnconfiguredAiProvider())
+const inningsSummary = createInningsSummaryService(matchFactsRepo, createUnconfiguredAiProvider())
+const app = buildApp(config, { matches, auth, predictions, chat, ask, inningsSummary, checkDatabase: async () => { if (!ready) throw new Error('offline') } })
 
 before(async () => app.ready())
 after(async () => app.close())
@@ -312,4 +312,14 @@ test('responses include baseline security headers', async () => {
 test('service refuses ball history for unknown matches', async () => {
   assert.equal(await matches.getBallsAfter('missing', 0), null)
   balls = [ball(1), ball(2), ball(3)]
+})
+
+test('summary API returns 3 computed highlights and validates innings query', async () => {
+  const ok = await app.inject('/api/matches/demo/summary?innings=1')
+  assert.equal(ok.statusCode, 200)
+  assert.equal(ok.json().highlights.length, 3)
+  assert.equal(ok.json().source, 'computed')
+  assert.equal((await app.inject('/api/matches/demo/summary?innings=0')).statusCode, 400)
+  assert.equal((await app.inject('/api/matches/demo/summary?innings=9')).statusCode, 404)
+  assert.equal((await app.inject('/api/matches/unknown/summary')).statusCode, 404)
 })
