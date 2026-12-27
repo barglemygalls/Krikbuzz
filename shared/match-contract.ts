@@ -104,6 +104,9 @@ export interface ScorecardResponse {
   maxOvers: number
   currentInnings: number
   lastSequence: number
+  status?: MatchStatus
+  resultText?: string
+  generation?: number
   innings: InningsScorecard[]
 }
 
@@ -120,6 +123,14 @@ export interface StreamReadyEvent {
   type: 'ready'
   matchId: string
   lastSequence: number
+  generation?: number
+}
+
+export interface MatchResetEvent {
+  type: 'match-reset'
+  matchId: string
+  lastSequence: number
+  generation: number
 }
 
 export type PredictionBucket = '0-5' | '6-10' | '11+'
@@ -218,7 +229,7 @@ export interface AskMatchResponse {
   dataAvailable: boolean
 }
 
-export type MatchStreamFrame = BallStreamEvent | StreamReadyEvent | PredictionRealtimeEvent | ChatRealtimeEvent | BallCommentaryEvent
+export type MatchStreamFrame = BallStreamEvent | StreamReadyEvent | MatchResetEvent | PredictionRealtimeEvent | ChatRealtimeEvent | BallCommentaryEvent
 
 export interface BallHistoryResponse {
   balls: BallDelivery[]

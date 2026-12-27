@@ -1,4 +1,4 @@
-import type { BallCommentaryEvent, BallStreamEvent, ChatRealtimeEvent, MatchStreamFrame, PredictionRealtimeEvent, ScorecardResponse } from '../../../../shared/match-contract'
+import type { BallCommentaryEvent, BallStreamEvent, ChatRealtimeEvent, MatchResetEvent, MatchStreamFrame, PredictionRealtimeEvent, ScorecardResponse } from '../../../../shared/match-contract'
 import { MatchEventProcessor, type SequenceRecoverySource } from './event-processor'
 
 export type MatchConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'recovering' | 'offline' | 'error'
@@ -17,6 +17,7 @@ export type StreamSocketFactory = (url: string) => StreamSocket
 export interface MatchStreamClientOptions {
   matchId: string
   initialSequence: number
+  initialGeneration?: number
   source: SequenceRecoverySource
   onDelivery: (event: BallStreamEvent) => void
   onSnapshot: (snapshot: ScorecardResponse) => void
@@ -24,6 +25,7 @@ export interface MatchStreamClientOptions {
   onPredictionEvent?: (event: PredictionRealtimeEvent) => void
   onChatMessage?: (event: ChatRealtimeEvent) => void
   onCommentary?: (event: BallCommentaryEvent) => void
+  onMatchReset?: (generation?: number) => void
   onReady?: () => void
   socketFactory?: StreamSocketFactory
   random?: () => number
@@ -98,6 +100,7 @@ export class MatchStreamClient {
   private readonly seenPredictionEvents = new Set<string>()
   private readonly seenChatEvents = new Set<string>()
   private readonly seenCommentaryEvents = new Set<string>()
+  private currentGeneration: number | undefined
   private readonly onOnline = () => this.connect()
   private readonly onOffline = () => { this.setStatus('offline'); this.closeSocket(1000, 'Browser offline.') }
   private readonly onVisibility = () => { if (document.visibilityState === 'visible' && (!this.socket || this.socket.readyState > 1)) this.connect() }
@@ -108,6 +111,7 @@ export class MatchStreamClient {
     this.isOnline = options.isOnline ?? (() => navigator.onLine)
     this.baseDelayMs = options.baseDelayMs ?? 500
     this.maxDelayMs = options.maxDelayMs ?? 30_000
+    this.currentGeneration = options.initialGeneration
     this.processor = new MatchEventProcessor(options.matchId, options.initialSequence, options.source, {
       onDelivery: options.onDelivery,
       onSnapshot: options.onSnapshot,
@@ -162,14 +166,21 @@ export class MatchStreamClient {
       let frame: MatchStreamFrame
       try { frame = JSON.parse(String(message.data)) as MatchStreamFrame } catch { this.setStatus('error'); this.closeSocket(4002, 'Malformed stream frame.'); return }
       if (frame?.type === 'ball' && Number.isSafeInteger(frame.seq)) this.processor.receive(frame)
-      else if (frame?.type === 'ready' && frame.matchId === this.options.matchId) {
-        void this.processor.reconcile().then(() => {
-          if (this.socket === socket && socket.readyState === 1) {
-            this.streamReady = true
-            this.reconnectAttempts = 0
-            this.setStatus(this.processor.isRecovering ? 'recovering' : 'live')
-            this.options.onReady?.()
+      else if (frame?.type === 'match-reset' && frame.matchId === this.options.matchId) {
+        this.handleMatchReset((frame as MatchResetEvent).generation, 0)
+      } else if (frame?.type === 'ready' && frame.matchId === this.options.matchId) {
+        void this.options.source.snapshot().then((snapshot) => {
+          if (this.socket !== socket || socket.readyState !== 1) return
+          if (this.shouldResetForSnapshot(snapshot)) {
+            this.handleMatchReset(snapshot.generation, snapshot.lastSequence, snapshot)
+          } else {
+            if (snapshot.generation !== undefined) this.currentGeneration = snapshot.generation
+            this.options.onSnapshot(snapshot)
           }
+          this.streamReady = true
+          this.reconnectAttempts = 0
+          this.setStatus(this.processor.isRecovering ? 'recovering' : 'live')
+          this.options.onReady?.()
         }).catch(() => { this.setStatus('error'); this.closeSocket(4013, 'Could not reconcile match snapshot.') })
       } else if (frame && typeof frame.type === 'string' && predictionEventTypes.has(frame.type as PredictionRealtimeEvent['type']) && 'eventId' in frame && typeof frame.eventId === 'string' && frame.matchId === this.options.matchId) {
         if (!this.seenPredictionEvents.has(frame.eventId)) {
@@ -194,11 +205,39 @@ export class MatchStreamClient {
     socket.onerror = () => { if (this.socket === socket) this.setStatus('error') }
     socket.onclose = () => {
       if (this.socket !== socket) return
+      const wasReady = this.streamReady
       this.socket = null
       if (!this.running) return
       if (!this.isOnline()) { this.setStatus('offline'); return }
+      if (!wasReady && this.processor.lastContiguousSequence > 0) {
+        void this.options.source.snapshot().then((snapshot) => {
+          if (this.shouldResetForSnapshot(snapshot)) {
+            this.handleMatchReset(snapshot.generation, snapshot.lastSequence, snapshot)
+          }
+        }).catch(() => undefined).finally(() => {
+          if (this.running && this.isOnline()) this.scheduleReconnect()
+        })
+        return
+      }
       this.scheduleReconnect()
     }
+  }
+
+  private shouldResetForSnapshot(snapshot: ScorecardResponse): boolean {
+    if (snapshot.generation !== undefined && this.currentGeneration !== undefined && snapshot.generation !== this.currentGeneration) {
+      return true
+    }
+    return snapshot.lastSequence < this.processor.lastContiguousSequence
+  }
+
+  private handleMatchReset(generation: number | undefined, nextSequence: number, snapshot?: ScorecardResponse): void {
+    this.currentGeneration = generation
+    this.seenPredictionEvents.clear()
+    this.seenChatEvents.clear()
+    this.seenCommentaryEvents.clear()
+    this.processor.reset(nextSequence)
+    if (snapshot) this.options.onSnapshot(snapshot)
+    this.options.onMatchReset?.(generation)
   }
 
   private scheduleReconnect(): void {

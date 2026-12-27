@@ -19,7 +19,7 @@ import type { ChatMessageRecord } from '../../shared/match-contract.js'
 const config: AppConfig = {
   NODE_ENV: 'test', DATABASE_URL: 'postgresql://test:test@127.0.0.1:5432/test',
   JWT_SECRET: 'test-secret-that-is-at-least-thirty-two-characters', HOST: '127.0.0.1', PORT: 3001,
-  CORS_ORIGIN: 'http://127.0.0.1:5173', TRUST_PROXY: false, SIMULATOR_INTERVAL_MS: 3_000, SIMULATOR_LEASE_MS: 10_000,
+  CORS_ORIGIN: 'http://127.0.0.1:5173', TRUST_PROXY: false, SIMULATOR_INTERVAL_MS: 3_000, SIMULATOR_LEASE_MS: 10_000, DEMO_RESET_PAUSE_MS: 15_000,
   MODERATION_PROVIDER: 'unconfigured', MODERATION_BASE_URL: 'https://api.openai.com/v1', MODERATION_MODEL: 'omni-moderation-latest', MODERATION_TIMEOUT_MS: 4_000,
   AI_PROVIDER: 'unconfigured', AI_BASE_URL: 'https://api.openai.com/v1', AI_MODEL: 'gpt-4o-mini', AI_TIMEOUT_MS: 4_000,
 }

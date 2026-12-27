@@ -1,5 +1,5 @@
 import type WebSocket from 'ws'
-import type { BallCommentaryEvent, BallStreamEvent, ChatRealtimeEvent, PredictionRealtimeEvent, StreamReadyEvent } from '../../../../shared/match-contract.js'
+import type { BallCommentaryEvent, BallStreamEvent, ChatRealtimeEvent, MatchResetEvent, PredictionRealtimeEvent, StreamReadyEvent } from '../../../../shared/match-contract.js'
 
 export interface ReplaySource {
   latestSequence(matchId: string): Promise<number>
@@ -149,6 +149,22 @@ export class RealtimeHub {
     let queued = 0
     for (const client of [...clients]) {
       if (!client.closed && this.enqueueSerialized(client, serialized, undefined, byteLength)) queued += 1
+    }
+    return queued
+  }
+
+  publishReset(matchId: string, generation: number): number {
+    const clients = this.clientsByMatch.get(matchId)
+    if (!clients?.size) return 0
+    const frame: MatchResetEvent = { type: 'match-reset', matchId, lastSequence: 0, generation }
+    const serialized = JSON.stringify(frame)
+    const byteLength = Buffer.byteLength(serialized, 'utf8')
+    let queued = 0
+    for (const client of [...clients]) {
+      if (client.closed) continue
+      client.lastQueuedSequence = 0
+      client.pendingLive.clear()
+      if (this.enqueueSerialized(client, serialized, undefined, byteLength)) queued += 1
     }
     return queued
   }

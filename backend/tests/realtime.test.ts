@@ -10,7 +10,7 @@ import { RealtimeHub, type ReplaySource } from '../src/modules/realtime/realtime
 const config: AppConfig = {
   NODE_ENV: 'test', DATABASE_URL: 'postgresql://test:test@localhost/test',
   JWT_SECRET: 'this-is-a-test-secret-with-more-than-thirty-two-bytes', HOST: '127.0.0.1', PORT: 3001,
-  CORS_ORIGIN: 'http://127.0.0.1:5173', TRUST_PROXY: false, SIMULATOR_INTERVAL_MS: 3000, SIMULATOR_LEASE_MS: 10000,
+  CORS_ORIGIN: 'http://127.0.0.1:5173', TRUST_PROXY: false, SIMULATOR_INTERVAL_MS: 3000, SIMULATOR_LEASE_MS: 10000, DEMO_RESET_PAUSE_MS: 15_000,
   MODERATION_PROVIDER: 'unconfigured', MODERATION_BASE_URL: 'https://api.openai.com/v1', MODERATION_MODEL: 'omni-moderation-latest', MODERATION_TIMEOUT_MS: 4_000,
   AI_PROVIDER: 'unconfigured', AI_BASE_URL: 'https://api.openai.com/v1', AI_MODEL: 'gpt-4o-mini', AI_TIMEOUT_MS: 4_000,
 }
@@ -216,6 +216,29 @@ test('interleaved ball, prediction, chat and commentary events preserve strict b
   assert.deepEqual(received.frames.filter((frame) => frame.type === 'ball').map((frame) => frame.seq), [1, 2])
   assert.equal(received.frames.filter((frame) => frame.type !== 'ball' && frame.type !== 'ready').length, 3)
   socket.close()
+  await waitFor(() => hub.connectedCount === 0)
+  hub.close(); await app.close()
+})
+
+test('publishReset broadcasts only to same-match clients, resets sequence cursor, and accepts fresh ball seq 1', async () => {
+  const { app, hub, history } = makeFixture({ initial: [ball('demo', 1), ball('demo', 2)] })
+  await app.ready()
+  const { socket: demoSocket, received: demo } = await connect(app, '/ws?matchId=demo&since=0')
+  const { socket: otherSocket, received: other } = await connect(app, '/ws?matchId=other&since=0')
+  await Promise.all([demo.ready(), other.ready()])
+  assert.deepEqual(demo.frames.filter((frame) => frame.type === 'ball').map((frame) => frame.seq), [1, 2])
+  assert.equal(hub.publishReset('demo', 2), 1)
+  await waitFor(() => demo.frames.some((frame) => frame.type === 'match-reset'))
+  const resetFrame = demo.frames.find((frame) => frame.type === 'match-reset')
+  assert.deepEqual(resetFrame, { type: 'match-reset', matchId: 'demo', lastSequence: 0, generation: 2 })
+  assert.equal(other.frames.some((frame) => frame.type === 'match-reset'), false)
+  history.length = 0
+  history.push(ball('demo', 1))
+  assert.equal(hub.publish(history[0]), 1)
+  await waitFor(() => demo.frames.filter((frame) => frame.type === 'ball').length === 3)
+  assert.deepEqual(demo.frames.filter((frame) => frame.type === 'ball').map((frame) => frame.seq), [1, 2, 1])
+  assert.equal(hub.connectedCount, 2)
+  demoSocket.close(); otherSocket.close()
   await waitFor(() => hub.connectedCount === 0)
   hub.close(); await app.close()
 })

@@ -19,15 +19,18 @@ async function fixture(prisma: PrismaClient, suffix: string, missingBowler = fal
   const matchId = `phase5-test-${suffix}`
   const sideA = await prisma.team.create({ data: { name: `Phase5 A ${suffix}` } })
   const sideB = await prisma.team.create({ data: { name: `Phase5 B ${suffix}` } })
-  const batter1 = await prisma.player.create({ data: { teamId: sideA.id, name: `Batter One ${suffix}`, battingOrder: 1 } })
-  const batter2 = await prisma.player.create({ data: { teamId: sideA.id, name: `Batter Two ${suffix}`, battingOrder: 2 } })
+  const sideABatters = await Promise.all(
+    Array.from({ length: 8 }, (_, index) =>
+      prisma.player.create({ data: { teamId: sideA.id, name: `Batter ${index + 1} ${suffix}`, battingOrder: index + 1 } }),
+    ),
+  )
   const bowler1 = await prisma.player.create({ data: { teamId: sideB.id, name: `Bowler One ${suffix}`, battingOrder: 1 } })
   const bowler2 = await prisma.player.create({ data: { teamId: sideB.id, name: `Bowler Two ${suffix}`, battingOrder: 2 } })
   await prisma.match.create({ data: { id: matchId, title: `Phase 5 ${suffix}`, isDemo: true, status: 'LIVE', maxOvers: 1, format: 'T1', currentInnings: 1 } })
   await prisma.matchTeam.createMany({ data: [{ matchId, teamId: sideA.id, position: 0 }, { matchId, teamId: sideB.id, position: 1 }] })
-  const state = createInningsState({ inningsNumber: 1, battingTeamId: sideA.id, bowlingTeamId: sideB.id, battingOrder: [batter1.id, batter2.id], bowlingOrder: [missingBowler ? `missing-${suffix}` : bowler1.id, bowler2.id], maxOvers: 1 })
+  const state = createInningsState({ inningsNumber: 1, battingTeamId: sideA.id, bowlingTeamId: sideB.id, battingOrder: sideABatters.map((p) => p.id), bowlingOrder: [missingBowler ? `missing-${suffix}` : bowler1.id, bowler2.id], maxOvers: 1 })
   await prisma.innings.create({ data: { matchId, number: 1, battingTeamId: sideA.id, scoreState: JSON.parse(JSON.stringify(state)) } })
-  return { matchId, state, teamIds: [sideA.id, sideB.id], playerIds: [batter1.id, batter2.id, bowler1.id, bowler2.id] }
+  return { matchId, state, teamIds: [sideA.id, sideB.id], playerIds: [...sideABatters.map((p) => p.id), bowler1.id, bowler2.id] }
 }
 
 async function cleanup(prisma: PrismaClient, matchId: string, teamIds: string[], playerIds: string[]) {
@@ -283,6 +286,106 @@ test('PostgreSQL persists delivery commentary once with outbox event and answers
     assert.equal(answer.source, 'computed')
   } finally {
     if (data) await cleanup(prisma, data.matchId, data.teamIds, data.playerIds)
+    await prisma.$disconnect()
+  }
+})
+
+test('demo match ends after innings 2 with result, pauses, then resets match state while preserving users', { skip: !databaseUrl }, async () => {
+  process.env.DATABASE_URL = databaseUrl
+  const prisma = new PrismaClient()
+  const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  let data: Awaited<ReturnType<typeof fixture>> | undefined
+  let userId: string | undefined
+  try {
+    data = await fixture(prisma, suffix)
+    const user = await prisma.user.create({ data: { name: `Keeper ${suffix}`, email: `keeper-${suffix}@example.test`, passwordHash: 'hashed-pw' } })
+    userId = user.id
+    let currentTime = new Date('2026-12-30T10:00:00.000Z')
+    const resetCalls: Array<{ matchId: string; generation: number }> = []
+    const repo = new PrismaMatchRepository(prisma, data.matchId, {
+      resetPauseMs: 5_000,
+      now: () => currentTime,
+      onMatchReset: (matchId, generation) => { resetCalls.push({ matchId, generation }) },
+    })
+    assert.equal(await repo.claimLease('lifecycle-owner', 30_000), true)
+
+    // Submit a prediction, chat message, and generate commentary during the match
+    const predictions = createPredictionService(new PrismaPredictionRepository(prisma))
+    await predictions.submit({ matchId: data.matchId, userId, innings: 1, over: 1, bucket: '6-10' })
+    const chat = createChatService(
+      new PrismaChatRepository(prisma),
+      { name: 'mock', async moderate() { return { allowed: true } } },
+      undefined,
+      () => currentTime,
+    )
+    await chat.postMessage({ matchId: data.matchId, userId, text: 'Exciting match!' })
+
+    // Play out both innings until match completes (never creates innings 3)
+    for (let step = 0; step < 120; step += 1) {
+      const progressed = await repo.generateAndPersistNext('lifecycle-owner')
+      const match = await prisma.match.findUniqueOrThrow({ where: { id: data.matchId } })
+      if (match.status === 'COMPLETED') break
+      assert.equal(progressed, true)
+    }
+
+    const completedMatch = await prisma.match.findUniqueOrThrow({ where: { id: data.matchId } })
+    assert.equal(completedMatch.status, 'COMPLETED')
+    assert.equal(completedMatch.currentInnings, 2)
+    assert.ok(completedMatch.resultText && completedMatch.resultText.length > 0)
+    assert.equal(await prisma.innings.count({ where: { matchId: data.matchId } }), 2)
+
+    const completedScorecard = await repo.getScorecard(data.matchId)
+    assert.equal(completedScorecard?.status, 'completed')
+    assert.equal(completedScorecard?.resultText, completedMatch.resultText)
+    assert.equal(completedScorecard?.generation, 1)
+
+    // Generate commentary for seq 1 so reset cleanup of DeliveryCommentary is verified
+    const worker = createCommentaryWorker(new PrismaCommentaryRepository(prisma), createUnconfiguredAiProvider())
+    assert.ok((await worker.processOnce()) >= 1)
+    assert.ok((await prisma.deliveryCommentary.count({ where: { matchId: data.matchId } })) >= 1)
+    assert.ok((await prisma.prediction.count({ where: { matchId: data.matchId } })) === 1)
+    assert.ok((await prisma.chatMessage.count({ where: { matchId: data.matchId } })) === 1)
+
+    // Before resetPauseMs elapses, simulator must NOT reset the match
+    currentTime = new Date(currentTime.getTime() + 4_999)
+    assert.equal(await repo.generateAndPersistNext('lifecycle-owner'), false)
+    assert.equal(resetCalls.length, 0)
+    assert.equal((await prisma.match.findUniqueOrThrow({ where: { id: data.matchId } })).status, 'COMPLETED')
+
+    // After resetPauseMs elapses, match resets atomically and fires onMatchReset
+    currentTime = new Date(currentTime.getTime() + 2)
+    assert.equal(await repo.generateAndPersistNext('lifecycle-owner'), true)
+    assert.deepEqual(resetCalls, [{ matchId: data.matchId, generation: 2 }])
+
+    const freshMatch = await prisma.match.findUniqueOrThrow({ where: { id: data.matchId } })
+    assert.equal(freshMatch.status, 'LIVE')
+    assert.equal(freshMatch.currentInnings, 1)
+    assert.equal(freshMatch.resultText, null)
+    assert.equal(freshMatch.completedAt, null)
+    assert.equal(await prisma.innings.count({ where: { matchId: data.matchId } }), 1)
+    assert.equal(await prisma.delivery.count({ where: { matchId: data.matchId } }), 0)
+    assert.equal(await prisma.outboxEvent.count({ where: { matchId: data.matchId } }), 0)
+    assert.equal(await prisma.realtimeEventOutbox.count({ where: { matchId: data.matchId } }), 0)
+    assert.equal(await prisma.deliveryCommentary.count({ where: { matchId: data.matchId } }), 0)
+    assert.equal(await prisma.prediction.count({ where: { matchId: data.matchId } }), 0)
+    assert.equal(await prisma.predictionWindow.count({ where: { matchId: data.matchId } }), 0)
+    assert.equal(await prisma.chatMessage.count({ where: { matchId: data.matchId } }), 0)
+
+    // User account is preserved!
+    const keptUser = await prisma.user.findUnique({ where: { id: userId } })
+    assert.equal(keptUser?.email, `keeper-${suffix}@example.test`)
+
+    // Next delivery starts cleanly at sequence 1 in generation 2
+    assert.equal(await repo.generateAndPersistNext('lifecycle-owner'), true)
+    const freshBalls = await repo.listBallsAfter(data.matchId, 0)
+    assert.deepEqual(freshBalls.map((b) => b.seq), [1])
+    const freshScorecard = await repo.getScorecard(data.matchId)
+    assert.equal(freshScorecard?.status, 'live')
+    assert.equal(freshScorecard?.generation, 2)
+    assert.equal(freshScorecard?.lastSequence, 1)
+  } finally {
+    if (data) await cleanup(prisma, data.matchId, data.teamIds, data.playerIds)
+    if (userId) await prisma.user.delete({ where: { id: userId } })
     await prisma.$disconnect()
   }
 })

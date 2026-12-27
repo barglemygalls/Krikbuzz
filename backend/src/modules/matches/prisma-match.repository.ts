@@ -32,6 +32,28 @@ function stateFromJson(value: Prisma.JsonValue | null): InningsState | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as unknown as InningsState : null
 }
 function toJson(value: unknown): Prisma.InputJsonValue { return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue }
+function readGeneration(metadata: Prisma.JsonValue | null): number {
+  const obj = jsonObject(metadata)
+  const value = obj?.generation
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : 1
+}
+function computeResultText(
+  innings1: InningsState,
+  innings2: InningsState,
+  teamNames: Map<string, string>,
+): string {
+  const firstTeam = teamNames.get(innings1.battingTeamId) ?? 'First side'
+  const secondTeam = teamNames.get(innings2.battingTeamId) ?? 'Second side'
+  if (innings2.runs > innings1.runs) {
+    const wicketsInHand = Math.max(0, (innings2.battingOrder.length - 1) - innings2.wickets)
+    return `${secondTeam} won by ${wicketsInHand} wicket${wicketsInHand === 1 ? '' : 's'}`
+  }
+  if (innings2.runs === innings1.runs) {
+    return `Match tied (${innings1.runs} each)`
+  }
+  const margin = innings1.runs - innings2.runs
+  return `${firstTeam} won by ${margin} run${margin === 1 ? '' : 's'}`
+}
 function predictionBucket(value: ReturnType<typeof bucketForRuns>): 'RUNS_0_5' | 'RUNS_6_10' | 'RUNS_11_PLUS' { return value === '0-5' ? 'RUNS_0_5' : value === '6-10' ? 'RUNS_6_10' : 'RUNS_11_PLUS' }
 
 async function persistPredictionEvent(tx: Prisma.TransactionClient, event: PredictionRealtimeEvent) {
@@ -64,7 +86,7 @@ function summary(match: MatchWithProjection): MatchSummary {
   const currentState = current ? stateFromJson(current.scoreState) : null
   return {
     id: match.id, status, isDemo: match.isDemo,
-    statusText: status === 'live' ? 'LIVE' : status === 'upcoming' ? 'SCHEDULED' : 'FULL TIME',
+    statusText: status === 'live' ? 'LIVE' : status === 'upcoming' ? 'SCHEDULED' : 'COMPLETED',
     ...(match.seriesName ? { seriesName: match.seriesName } : {}), ...(match.format ? { format: match.format } : {}),
     ...(match.scheduledAt ? { startTime: match.scheduledAt.toISOString() } : {}),
     ...(status === 'live' ? { inningsLabel: `Innings ${match.currentInnings}` } : {}),
@@ -94,8 +116,22 @@ function scorecardInnings(state: InningsState, names: Map<string, string>): Inni
   }
 }
 
+export interface PrismaMatchRepositoryOptions {
+  resetPauseMs?: number
+  onMatchReset?: (matchId: string, generation: number) => void
+  now?: () => Date
+}
+
 export class PrismaMatchRepository implements MatchRepository, SimulatorRepository {
-  constructor(private readonly prisma: PrismaClient, private readonly demoMatchId = 'demo') {}
+  private readonly resetPauseMs: number
+  private readonly onMatchReset?: (matchId: string, generation: number) => void
+  private readonly now: () => Date
+
+  constructor(private readonly prisma: PrismaClient, private readonly demoMatchId = 'demo', options: PrismaMatchRepositoryOptions = {}) {
+    this.resetPauseMs = options.resetPauseMs ?? 15_000
+    this.onMatchReset = options.onMatchReset
+    this.now = options.now ?? (() => new Date())
+  }
 
   async listMatches(): Promise<MatchSummary[]> {
     const matches = await this.prisma.match.findMany({ include: { teams: { include: { team: true }, orderBy: { position: 'asc' } }, innings: { orderBy: { number: 'asc' } } } })
@@ -163,7 +199,16 @@ export class PrismaMatchRepository implements MatchRepository, SimulatorReposito
       const playerIds = [...new Set(states.flatMap((state) => [...state.battingOrder, ...state.bowlingOrder]))]
       const players = await tx.player.findMany({ where: { id: { in: playerIds } }, select: { id: true, name: true } })
       const names = new Map(players.map((player) => [player.id, player.name]))
-      return { matchId, maxOvers: match.maxOvers, currentInnings: match.currentInnings, lastSequence: latest._max.sequence ?? 0, innings: states.map((state) => scorecardInnings(state, names)) }
+      return {
+        matchId,
+        maxOvers: match.maxOvers,
+        currentInnings: match.currentInnings,
+        lastSequence: latest._max.sequence ?? 0,
+        status: apiStatus(match.status),
+        ...(match.resultText ? { resultText: match.resultText } : {}),
+        generation: readGeneration(match.metadata),
+        innings: states.map((state) => scorecardInnings(state, names)),
+      }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
   }
 
@@ -183,15 +228,46 @@ export class PrismaMatchRepository implements MatchRepository, SimulatorReposito
   }
 
   async generateAndPersistNext(ownerId: string): Promise<boolean> {
-    return this.prisma.$transaction(async (tx) => {
+    let resetGeneration: number | undefined
+    const committed = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "Match" WHERE "id" = ${this.demoMatchId} FOR UPDATE`
       await tx.$queryRaw`SELECT "matchId" FROM "SimulatorLease" WHERE "matchId" = ${this.demoMatchId} FOR UPDATE`
       const lease = await tx.simulatorLease.findUnique({ where: { matchId: this.demoMatchId } })
       if (!lease || lease.ownerId !== ownerId || lease.expiresAt.getTime() <= Date.now()) return false
-      const match = await tx.match.findUnique({ where: { id: this.demoMatchId }, include: { teams: { orderBy: { position: 'asc' } } } })
+      const match = await tx.match.findUnique({ where: { id: this.demoMatchId }, include: { teams: { include: { team: { select: { id: true, name: true } } }, orderBy: { position: 'asc' } } } })
       if (!match) throw new Error('The seeded demo match is missing.')
-      if (match.status !== 'LIVE') return false
       if (match.teams.length !== 2) throw new Error('The seeded demo match is missing its teams.')
+      if (match.status === 'COMPLETED') {
+        const currentTime = this.now()
+        const completedAtMs = match.completedAt?.getTime() ?? 0
+        if (currentTime.getTime() - completedAtMs < this.resetPauseMs) return false
+        const nextGeneration = readGeneration(match.metadata) + 1
+        await tx.realtimeEventOutbox.deleteMany({ where: { matchId: this.demoMatchId } })
+        await tx.outboxEvent.deleteMany({ where: { matchId: this.demoMatchId } })
+        await tx.deliveryCommentary.deleteMany({ where: { matchId: this.demoMatchId } })
+        await tx.prediction.deleteMany({ where: { matchId: this.demoMatchId } })
+        await tx.predictionWindow.deleteMany({ where: { matchId: this.demoMatchId } })
+        await tx.chatMessage.deleteMany({ where: { matchId: this.demoMatchId } })
+        await tx.delivery.deleteMany({ where: { matchId: this.demoMatchId } })
+        await tx.innings.deleteMany({ where: { matchId: this.demoMatchId } })
+        const players = await tx.player.findMany({ where: { teamId: { in: match.teams.map((team) => team.teamId) } }, select: { id: true, teamId: true, battingOrder: true } })
+        const freshState = createInitialState(1, match.maxOvers, match.teams, players)
+        await tx.innings.create({ data: { matchId: this.demoMatchId, number: 1, battingTeamId: freshState.battingTeamId, scoreState: toJson(freshState) } })
+        const existingMetadata = jsonObject(match.metadata) ?? {}
+        await tx.match.update({
+          where: { id: this.demoMatchId },
+          data: {
+            status: 'LIVE',
+            completedAt: null,
+            resultText: null,
+            currentInnings: 1,
+            metadata: toJson({ ...existingMetadata, generation: nextGeneration }),
+          },
+        })
+        resetGeneration = nextGeneration
+        return true
+      }
+      if (match.status !== 'LIVE') return false
       const current = await tx.innings.findFirst({ where: { matchId: this.demoMatchId, number: match.currentInnings } })
       if (!current) throw new Error('The current demo innings is missing.')
       const state = stateFromJson(current.scoreState)
@@ -240,17 +316,26 @@ export class PrismaMatchRepository implements MatchRepository, SimulatorReposito
       let nextState: InningsState | undefined
       let resultingCurrentInnings = current.number
       if (applied.state.status === 'complete') {
-        const nextNumber = current.number + 1
-        let target: number | undefined
-        if (nextNumber % 2 === 0) {
-          const previous = await tx.innings.findUnique({ where: { matchId_number: { matchId: this.demoMatchId, number: current.number } }, select: { scoreState: true } })
-          target = (stateFromJson(previous?.scoreState ?? null)?.runs ?? 0) + 1
+        if (current.number >= 2) {
+          const innings1Row = await tx.innings.findUnique({ where: { matchId_number: { matchId: this.demoMatchId, number: 1 } }, select: { scoreState: true } })
+          const innings1State = stateFromJson(innings1Row?.scoreState ?? null)
+          const teamNames = new Map(match.teams.map((entry) => [entry.team.id, entry.team.name]))
+          const resultText = innings1State
+            ? computeResultText(innings1State, applied.state, teamNames)
+            : `${teamNames.get(applied.state.battingTeamId) ?? 'Match'} completed`
+          await tx.match.update({
+            where: { id: this.demoMatchId },
+            data: { status: 'COMPLETED', completedAt: this.now(), resultText },
+          })
+        } else {
+          const nextNumber = current.number + 1
+          const target = applied.state.runs + 1
+          const players = await tx.player.findMany({ where: { teamId: { in: match.teams.map((team) => team.teamId) } }, select: { id: true, teamId: true, battingOrder: true } })
+          nextState = createInitialState(nextNumber, match.maxOvers, match.teams, players, target)
+          await tx.innings.create({ data: { matchId: this.demoMatchId, number: nextNumber, battingTeamId: nextState.battingTeamId, target, scoreState: toJson(nextState) } })
+          await tx.match.update({ where: { id: this.demoMatchId }, data: { currentInnings: nextNumber } })
+          resultingCurrentInnings = nextNumber
         }
-        const players = await tx.player.findMany({ where: { teamId: { in: match.teams.map((team) => team.teamId) } }, select: { id: true, teamId: true, battingOrder: true } })
-        nextState = createInitialState(nextNumber, match.maxOvers, match.teams, players, target)
-        await tx.innings.create({ data: { matchId: this.demoMatchId, number: nextNumber, battingTeamId: nextState.battingTeamId, ...(target === undefined ? {} : { target }), scoreState: toJson(nextState) } })
-        await tx.match.update({ where: { id: this.demoMatchId }, data: { currentInnings: nextNumber } })
-        resultingCurrentInnings = nextNumber
       }
       const playerIds = [...new Set([...applied.state.battingOrder, ...applied.state.bowlingOrder, ...(nextState ? [...nextState.battingOrder, ...nextState.bowlingOrder] : [])])]
       const playerNames = await tx.player.findMany({ where: { id: { in: playerIds } }, select: { id: true, name: true } })
@@ -266,5 +351,9 @@ export class PrismaMatchRepository implements MatchRepository, SimulatorReposito
       await tx.outboxEvent.create({ data: { id: `outbox-${this.demoMatchId}-${sequence}`, matchId: this.demoMatchId, sequence, deliveryId: delivery.id, event: toJson(streamEvent) } })
       return true
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 10_000 })
+    if (resetGeneration !== undefined) {
+      this.onMatchReset?.(this.demoMatchId, resetGeneration)
+    }
+    return committed
   }
 }

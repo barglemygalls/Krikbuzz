@@ -87,20 +87,31 @@ function SectionTitle({ kicker, title, detail }: { kicker?: string; title: strin
 interface DemoData { match: MatchDetailResponse; scorecard: ScorecardResponse; balls: BallDelivery[]; commentaryBySeq: Record<number, BallCommentaryRecord> }
 
 function mergeScorecard(previous: ScorecardResponse, incoming: ScorecardResponse): ScorecardResponse {
+  if (incoming.generation !== undefined && previous.generation !== undefined && incoming.generation !== previous.generation) {
+    return { ...incoming, innings: [...incoming.innings].sort((a, b) => a.inningsNumber - b.inningsNumber) }
+  }
   const innings = new Map(previous.innings.map((item) => [item.inningsNumber, item]))
   for (const item of incoming.innings) innings.set(item.inningsNumber, item)
-  return { ...incoming, lastSequence: Math.max(previous.lastSequence, incoming.lastSequence), innings: [...innings.values()].sort((a, b) => a.inningsNumber - b.inningsNumber) }
+  const generation = incoming.generation ?? previous.generation
+  return { ...incoming, ...(generation !== undefined ? { generation } : {}), lastSequence: Math.max(previous.lastSequence, incoming.lastSequence), innings: [...innings.values()].sort((a, b) => a.inningsNumber - b.inningsNumber) }
 }
 
 function matchFromScorecard(match: MatchDetailResponse, scorecard: ScorecardResponse): MatchDetailResponse {
+  const isReset = scorecard.generation !== undefined && scorecard.lastSequence < (match.lastSequence ?? 0)
   const newest = new Map<string, InningsScorecard>()
   for (const innings of [...scorecard.innings].sort((a, b) => a.inningsNumber - b.inningsNumber)) newest.set(innings.battingTeamId, innings)
+  const status = scorecard.status ?? match.status
   return {
-    ...match, currentInnings: scorecard.currentInnings, lastSequence: Math.max(match.lastSequence ?? 0, scorecard.lastSequence),
+    ...match,
+    status,
+    statusText: status === 'live' ? 'LIVE' : status === 'upcoming' ? 'SCHEDULED' : 'COMPLETED',
+    ...(scorecard.resultText ? { resultText: scorecard.resultText } : status === 'live' ? { resultText: undefined } : {}),
+    currentInnings: scorecard.currentInnings,
+    lastSequence: isReset ? scorecard.lastSequence : Math.max(match.lastSequence ?? 0, scorecard.lastSequence),
     inningsLabel: `Innings ${scorecard.currentInnings}`,
     teams: match.teams.map((team) => {
       const innings = newest.get(team.id)
-      return innings ? { ...team, score: { runs: innings.runs, wickets: innings.wickets, overs: innings.overs, runRate: innings.runRate } } : team
+      return innings ? { ...team, score: { runs: innings.runs, wickets: innings.wickets, overs: innings.overs, runRate: innings.runRate } } : { ...team, score: undefined }
     }) as MatchDetailResponse['teams'],
   }
 }
@@ -112,6 +123,7 @@ function useDemoData() {
   const [connection, setConnection] = useState<MatchConnectionStatus>('connecting')
   const [predictionRevision, setPredictionRevision] = useState(0)
   const [chatReadyRevision, setChatReadyRevision] = useState(0)
+  const [resetRevision, setResetRevision] = useState(0)
   const [liveChatMessages, setLiveChatMessages] = useState<ChatMessageRecord[]>([])
   const dataRef = useRef<DemoData | null>(null)
   useEffect(() => { dataRef.current = data }, [data])
@@ -132,7 +144,7 @@ function useDemoData() {
         setError(null)
 
         stream = new MatchStreamClient({
-          matchId: 'demo', initialSequence: scorecard.lastSequence,
+          matchId: 'demo', initialSequence: scorecard.lastSequence, initialGeneration: scorecard.generation,
           source: {
             history: async (since, limit) => (await getBallPage(since, Math.min(limit, 200), controller.signal)).balls,
             snapshot: () => getScorecard(controller.signal),
@@ -143,9 +155,19 @@ function useDemoData() {
               if (!previous) return previous
               const bySequence = new Map([...previous.balls, event].map((ball) => [ball.seq, ball]))
               const commentaryBySeq = event.commentary ? { ...previous.commentaryBySeq, [event.seq]: event.commentary } : previous.commentaryBySeq
-              const scorecardNext = event.score ? mergeScorecard(previous.scorecard, { matchId: 'demo', maxOvers: event.maxOvers, currentInnings: event.currentInnings, lastSequence: event.seq, innings: [event.score, ...(event.nextInnings ? [event.nextInnings] : [])] }) : previous.scorecard
+              const scorecardNext = event.score ? mergeScorecard(previous.scorecard, { matchId: 'demo', maxOvers: event.maxOvers, currentInnings: event.currentInnings, lastSequence: event.seq, generation: previous.scorecard.generation, status: 'live', innings: [event.score, ...(event.nextInnings ? [event.nextInnings] : [])] }) : previous.scorecard
               return { match: matchFromScorecard(previous.match, scorecardNext), scorecard: scorecardNext, balls: [...bySequence.values()].sort((a, b) => a.seq - b.seq).slice(-24), commentaryBySeq }
             })
+            if (event.score?.status === 'complete' && event.currentInnings >= 2 && !event.nextInnings) {
+              void getScorecard(controller.signal).then((completedScorecard) => {
+                if (!active) return
+                setData((previous) => {
+                  if (!previous) return previous
+                  const scorecardNext = mergeScorecard(previous.scorecard, completedScorecard)
+                  return { ...previous, scorecard: scorecardNext, match: matchFromScorecard(previous.match, scorecardNext) }
+                })
+              }).catch(() => undefined)
+            }
           },
           onSnapshot: (snapshot) => {
             if (!active) return
@@ -163,6 +185,56 @@ function useDemoData() {
           onCommentary: (event) => {
             if (!active) return
             setData((previous) => previous ? { ...previous, commentaryBySeq: { ...previous.commentaryBySeq, [event.seq]: event.commentary } } : previous)
+          },
+          onMatchReset: (nextGeneration) => {
+            if (!active) return
+            setLiveChatMessages([])
+            setResetRevision((revision) => revision + 1)
+            setPredictionRevision((revision) => revision + 1)
+            setChatReadyRevision((revision) => revision + 1)
+            setData((previous) => {
+              if (!previous) return previous
+              const clearedScorecard: ScorecardResponse = {
+                matchId: previous.scorecard.matchId,
+                maxOvers: previous.scorecard.maxOvers,
+                currentInnings: 1,
+                lastSequence: 0,
+                status: 'live',
+                ...(nextGeneration !== undefined ? { generation: nextGeneration } : previous.scorecard.generation !== undefined ? { generation: previous.scorecard.generation + 1 } : {}),
+                innings: [],
+              }
+              return {
+                match: matchFromScorecard({ ...previous.match, status: 'live', resultText: undefined, lastSequence: 0 }, clearedScorecard),
+                scorecard: clearedScorecard,
+                balls: [],
+                commentaryBySeq: {},
+              }
+            })
+            void Promise.all([getDemoMatch(controller.signal), getScorecard(controller.signal)]).then(async ([freshMatch, freshScorecard]) => {
+              const freshBalls = await getBallPage(0, 200, controller.signal)
+              if (!active) return
+              setData((previous) => {
+                const bySeq = new Map(freshBalls.balls.map((item) => [item.seq, item]))
+                if (previous && previous.scorecard.generation === freshScorecard.generation) {
+                  for (const item of previous.balls) {
+                    if (!bySeq.has(item.seq)) bySeq.set(item.seq, item)
+                  }
+                }
+                const nextCommentary: Record<number, BallCommentaryRecord> = previous && previous.scorecard.generation === freshScorecard.generation ? { ...previous.commentaryBySeq } : {}
+                for (const item of freshBalls.balls) {
+                  if (item.commentary) nextCommentary[item.seq] = item.commentary
+                }
+                const scorecardNext = previous && previous.scorecard.generation === freshScorecard.generation
+                  ? mergeScorecard(freshScorecard, previous.scorecard)
+                  : freshScorecard
+                return {
+                  match: matchFromScorecard(freshMatch, scorecardNext),
+                  scorecard: scorecardNext,
+                  balls: [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-24),
+                  commentaryBySeq: nextCommentary,
+                }
+              })
+            }).catch(() => undefined)
           },
           onReady: () => {
             setPredictionRevision((revision) => revision + 1)
@@ -191,7 +263,7 @@ function useDemoData() {
     void initialize()
     return () => { active = false; stream?.stop(); controller.abort() }
   }, [])
-  return { data, error, loading, connection, predictionRevision, liveChatMessages, chatReadyRevision }
+  return { data, error, loading, connection, predictionRevision, liveChatMessages, chatReadyRevision, resetRevision }
 }
 
 function mergeChatMessages(existing: ChatMessageRecord[], incoming: ChatMessageRecord[]): ChatMessageRecord[] {
@@ -233,10 +305,12 @@ function activeInnings(scorecard?: ScorecardResponse): InningsScorecard | undefi
 }
 
 function MatchLayout({ path, go, currentUser }: { path: string; go: (path: string) => void; currentUser: StoredUser | null }) {
-  const { data, error, loading, connection, predictionRevision, liveChatMessages, chatReadyRevision } = useDemoData()
+  const { data, error, loading, connection, predictionRevision, liveChatMessages, chatReadyRevision, resetRevision } = useDemoData()
   const active = matchSections.find((item) => item.path === path)
   const subpage = path !== '/matches/demo'
   const current = activeInnings(data?.scorecard)
+  const isCompleted = data?.scorecard.status === 'completed' || data?.match.status === 'completed'
+  const resultText = data?.scorecard.resultText ?? data?.match.resultText
   const isStale = connection === 'offline' || connection === 'reconnecting' || connection === 'error'
   const latestBall = data?.balls.at(-1)
   const announcement = latestBall?.wickets?.length ? `Wicket on ${latestBall.innings}.${latestBall.over}.${latestBall.ball}. Score ${current ? `${current.runs} for ${current.wickets}` : ''}.` : ''
@@ -248,15 +322,16 @@ function MatchLayout({ path, go, currentUser }: { path: string; go: (path: strin
     <div className="breadcrumb"><button type="button" onClick={() => go('/')}>MATCHES</button><span aria-hidden="true">/</span><span>DEMO MATCH</span></div>
     <section className="score-hero" aria-labelledby="match-title">
       <div className="match-meta"><span className="demo-tag"><span className="tag-dot" aria-hidden="true" /> PERSISTENT DEMO · T{data?.scorecard.maxOvers ?? 5}</span><span className="meta-divider" aria-hidden="true" /><span className={`connection-state connection-state--${connection}`}><span className="connection-dot" aria-hidden="true" /> {connectionLabel(connection, error, loading)}</span></div>
+      {isCompleted && resultText && <div className="result-banner" role="status"><strong>{resultText}</strong><span>A fresh demo match will begin shortly.</span></div>}
       {isStale && !error && <div className="stale-banner" role="status"><span aria-hidden="true">!</span><span>{connection === 'offline' ? 'You are offline. Showing the last recorded score.' : connection === 'reconnecting' ? 'Connection interrupted. Reconnecting to catch up on missed deliveries.' : 'Stream error. Retrying automatically.'}</span></div>}
       <div className="score-layout">
-        <div className="score-identity"><span className="eyebrow">MATCH CENTRE <span className="slash">/</span> DEMO</span><h1 id="match-title">{data?.match.title ?? 'The game, delivery by delivery.'}</h1><p className="score-note">{error ? `Match data unavailable: ${error}` : data ? (current?.target ? `Target ${current.target} · ${current.runRate.toFixed(2)} run rate` : `${data.match.venue ?? 'Krikbuzz Demo Cup'} · ${current?.runRate.toFixed(2) ?? '0.00'} run rate`) : loading ? 'Loading persisted match state…' : 'No match state is available.'}</p></div>
+        <div className="score-identity"><span className="eyebrow">MATCH CENTRE <span className="slash">/</span> DEMO</span><h1 id="match-title">{data?.match.title ?? 'The game, delivery by delivery.'}</h1><p className="score-note">{error ? `Match data unavailable: ${error}` : data ? (isCompleted && resultText ? resultText : current?.target ? `Target ${current.target} · ${current.runRate.toFixed(2)} run rate` : `${data.match.venue ?? 'Krikbuzz Demo Cup'} · ${current?.runRate.toFixed(2) ?? '0.00'} run rate`) : loading ? 'Loading persisted match state…' : 'No match state is available.'}</p></div>
         <div className="score-placeholder"><span className="score-label">{current ? `INNINGS ${current.inningsNumber}` : 'SCORE'}</span><strong className={current ? '' : 'is-empty'}>{current ? <>{current.runs}<em>/</em>{current.wickets}</> : '—'}</strong><span className="overs-placeholder">OVERS <b>{current?.overs ?? '—'}</b></span></div>
       </div>
       <div className="team-strip">{data?.match.teams.map((team, index) => <div className="team-name" key={team.id}><span className={`team-monogram${index ? ' alt' : ''}`} aria-hidden="true">{team.shortName?.slice(0, 1) ?? team.name.slice(0, 1)}</span><span title={team.name}>{team.name}<small>{team.score ? `${team.score.runs}/${team.score.wickets ?? 0} · ${team.score.overs} OVERS` : 'WAITING TO BAT'}</small></span></div>) ?? <div className="team-name"><span className="team-monogram" aria-hidden="true">—</span><span>Match teams<small>{error ? 'DATA UNAVAILABLE' : 'LOADING'}</small></span></div>}</div>
     </section>
     <nav className="match-tabs" aria-label="Match sections">{matchSections.map((item) => <AppLink key={item.path} route={item} active={active?.path === item.path} onClick={() => go(item.path)} />)}<button type="button" className={`ask-link${path.endsWith('/ask') ? ' is-active' : ''}`} aria-current={path.endsWith('/ask') ? 'page' : undefined} aria-label="Ask the Match" onClick={() => go('/matches/demo/ask')}><span aria-hidden="true">✳</span><span className="ask-link-label">Ask the Match</span></button></nav>
-    {path.endsWith('/ask') ? <AskMatchView /> : path.endsWith('/scorecard') ? <ScorecardView scorecard={data?.scorecard} error={error} /> : path.endsWith('/predictions') ? <PredictionsView revision={predictionRevision} legalBalls={current?.legalBalls ?? 0} go={go} /> : path.endsWith('/leaderboard') ? <LeaderboardView revision={predictionRevision} currentUserId={currentUser?.id ?? null} /> : path.endsWith('/chat') ? <ChatView connection={connection} liveMessages={liveChatMessages} readyRevision={chatReadyRevision} go={go} /> : subpage ? <section className="route-foundation"><span className="eyebrow">DEMO MATCH <span className="slash">/</span> {labels[path]?.toUpperCase() ?? 'ASK THE MATCH'}</span><h2>{labels[path] ?? 'Ask the Match'}</h2><p>This section is ready for its later phase. No predictions, chat, or AI output is generated here.</p><button className="text-action" onClick={() => go('/matches/demo')}>← Return to match overview</button></section> : <MatchOverview data={data} error={error} loading={loading} go={go} />}
+    {path.endsWith('/ask') ? <AskMatchView /> : path.endsWith('/scorecard') ? <ScorecardView scorecard={data?.scorecard} error={error} /> : path.endsWith('/predictions') ? <PredictionsView revision={predictionRevision} legalBalls={current?.legalBalls ?? 0} go={go} /> : path.endsWith('/leaderboard') ? <LeaderboardView revision={predictionRevision} currentUserId={currentUser?.id ?? null} /> : path.endsWith('/chat') ? <ChatView connection={connection} liveMessages={liveChatMessages} readyRevision={chatReadyRevision} resetRevision={resetRevision} go={go} /> : subpage ? <section className="route-foundation"><span className="eyebrow">DEMO MATCH <span className="slash">/</span> {labels[path]?.toUpperCase() ?? 'ASK THE MATCH'}</span><h2>{labels[path] ?? 'Ask the Match'}</h2><p>This section is ready for its later phase. No predictions, chat, or AI output is generated here.</p><button className="text-action" onClick={() => go('/matches/demo')}>← Return to match overview</button></section> : <MatchOverview data={data} error={error} loading={loading} go={go} />}
   </main>
 }
 
@@ -508,7 +583,7 @@ function AskMatchView() {
   </section>
 }
 
-function ChatView({ connection, liveMessages, readyRevision, go }: { connection: MatchConnectionStatus; liveMessages: ChatMessageRecord[]; readyRevision: number; go: (path: string) => void }) {
+function ChatView({ connection, liveMessages, readyRevision, resetRevision, go }: { connection: MatchConnectionStatus; liveMessages: ChatMessageRecord[]; readyRevision: number; resetRevision: number; go: (path: string) => void }) {
   const [messages, setMessages] = useState<ChatMessageRecord[]>([])
   const [hasMore, setHasMore] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -570,6 +645,16 @@ function ChatView({ connection, liveMessages, readyRevision, go }: { connection:
       if (!signal?.aborted) setLoading(false)
     }
   }
+
+  useEffect(() => {
+    if (resetRevision === 0) return
+    setMessages([])
+    setHasMore(false)
+    latestMessageIdRef.current = undefined
+    const controller = new AbortController()
+    void fetchInitial(controller.signal)
+    return () => controller.abort()
+  }, [resetRevision])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -848,7 +933,7 @@ export function App() {
                     : 'Match centre'
   useEffect(() => { document.title = `${title} — Krikbuzz Live` }, [title])
   return <div className="app-shell"><Header path={path} go={go} user={user} />
-    {path === '/' ? <MatchDiscovery onOpen={go} /> : path === '/matches/demo' || path.startsWith('/matches/demo/') ? <MatchLayout path={path} go={go} currentUser={user} /> : path.startsWith('/matches/') ? <main id="main-content" className="page route-foundation"><span className="eyebrow">MATCH CENTRE</span><h2>Match detail is coming next.</h2><p>This match was found in discovery. Its match-centre data will be connected in a later phase.</p><button className="text-action" onClick={() => go('/')}>← Back to matches</button></main> : path === '/login' || path === '/signup' ? <AuthPage signup={path === '/signup'} go={go} onAuthenticated={setUser} /> : path === '/profile' ? <ProfilePage user={user} go={go} onSignOut={signOut} /> : <main id="main-content" className="page route-foundation"><span className="eyebrow">PAGE NOT FOUND</span><h2>This over is empty.</h2><button className="text-action" onClick={() => go('/')}>← Back to matches</button></main>}
+    {path === '/' ? <MatchDiscovery onOpen={go} /> : path === '/matches/demo' || path.startsWith('/matches/demo/') ? <MatchLayout path={path} go={go} currentUser={user} /> : path.startsWith('/matches/') ? <main id="main-content" className="page route-foundation"><span className="eyebrow">MATCH NOT AVAILABLE</span><h2>This match is not available.</h2><p>Live match-centre data is only available for the simulated demo match right now. Return to live matches to follow active play.</p><div className="profile-actions"><button type="button" className="button-primary" onClick={() => go('/')}>← Back to live matches</button><button type="button" className="button-secondary" onClick={() => go('/matches/demo')}>Open demo match →</button></div></main> : path === '/login' || path === '/signup' ? <AuthPage signup={path === '/signup'} go={go} onAuthenticated={setUser} /> : path === '/profile' ? <ProfilePage user={user} go={go} onSignOut={signOut} /> : <main id="main-content" className="page route-foundation"><span className="eyebrow">PAGE NOT FOUND</span><h2>This over is empty.</h2><button className="text-action" onClick={() => go('/')}>← Back to matches</button></main>}
     <nav className="mobile-nav" aria-label="Mobile navigation"><AppLink route={primary[0]} active={path === '/'} onClick={() => go('/')} /><AppLink route={primary[1]} active={path === '/matches/demo' || path.startsWith('/matches/demo/')} onClick={() => go('/matches/demo')} /><button type="button" className={`mobile-profile${path === '/profile' ? ' is-active' : ''}`} aria-current={path === '/profile' ? 'page' : undefined} onClick={() => go('/profile')}><span aria-hidden="true">◉</span><span>Profile</span></button></nav>
   </div>
 }

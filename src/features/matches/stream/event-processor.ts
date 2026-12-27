@@ -57,6 +57,16 @@ export class MatchEventProcessor {
   get lastContiguousSequence() { return this.cursor }
   get isRecovering() { return this.recovering }
 
+  reset(startSequence = 0): void {
+    this.cursor = startSequence
+    this.scoreSequence = startSequence
+    this.pending.clear()
+    if (this.recovering) {
+      this.recovering = false
+      this.callbacks.onRecovering(false)
+    }
+  }
+
   receive(event: BallStreamEvent): void {
     if (!Number.isSafeInteger(event.seq) || event.seq < 1 || event.type !== 'ball') {
       this.callbacks.onError?.(new Error('The match stream sent an invalid delivery event.'))

@@ -77,6 +77,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 .connection-state--error { color: var(--danger); }.connection-state--error .connection-dot { border: 0; background: var(--danger); }
 .stale-banner { display: flex; align-items: center; gap: 10px; margin-top: 14px; padding: 9px 12px; border-left: 2px solid var(--warning); background: #201c14; color: #edd092; font-size: 12px; }
 .stale-banner span:first-child { flex: 0 0 18px; height: 18px; display: grid; place-items: center; border: 1px solid #8a6d33; border-radius: 50%; font-size: 10px; font-weight: 800; }
+.result-banner { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 14px; margin-top: 14px; padding: 11px 14px; border-left: 2px solid var(--accent); background: #1a2117; font-size: 13px; }
+.result-banner strong { color: var(--accent); font-weight: 800; }
+.result-banner span { color: var(--secondary); font-size: 12px; }
 h1, h2, h3, p { margin-top: 0; }
 .discovery-page { padding-top: 40px; }
 .discovery-intro { min-height: 145px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding: 0 0 27px; }

@@ -64,6 +64,7 @@ async function run() {
     TRUST_PROXY: false,
     SIMULATOR_INTERVAL_MS: 3_000,
     SIMULATOR_LEASE_MS: 10_000,
+    DEMO_RESET_PAUSE_MS: 15_000,
     MODERATION_PROVIDER: 'unconfigured',
     MODERATION_BASE_URL: 'https://api.openai.com/v1',
     MODERATION_MODEL: 'omni-moderation-latest',

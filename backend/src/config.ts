@@ -14,6 +14,7 @@ const environmentSchema = z.object({
   WS_MAX_CONNECTIONS_PER_MATCH: z.coerce.number().int().min(10).max(200_000).optional(),
   SIMULATOR_INTERVAL_MS: z.coerce.number().int().min(250).max(3000).default(3000),
   SIMULATOR_LEASE_MS: z.coerce.number().int().min(1000).default(10_000),
+  DEMO_RESET_PAUSE_MS: z.coerce.number().int().min(500).max(300_000).default(15_000),
   MODERATION_PROVIDER: z.enum(['unconfigured', 'openai', 'http']).default('unconfigured'),
   MODERATION_API_KEY: z.string().min(1).optional(),
   MODERATION_API_URL: z.string().url().optional(),

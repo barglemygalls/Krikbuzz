@@ -23,9 +23,6 @@ import { PrismaMatchFactsRepository } from './modules/ai/prisma-match-facts.repo
 
 const config = loadConfig()
 const prisma = new PrismaClient()
-const matchRepository = new PrismaMatchRepository(prisma)
-const userRepository = new PrismaUserRepository(prisma)
-const simulator = createSimulatorService(matchRepository, { intervalMs: config.SIMULATOR_INTERVAL_MS, leaseMs: config.SIMULATOR_LEASE_MS, onError: (error) => console.error('Demo simulator tick failed.', error) })
 const realtime = new RealtimeHub({
   ...(config.WS_MAX_CONNECTIONS ? { maxConnections: config.WS_MAX_CONNECTIONS } : {}),
   ...(config.WS_MAX_CONNECTIONS_PER_MATCH ? { maxConnectionsPerMatch: config.WS_MAX_CONNECTIONS_PER_MATCH } : {}),
@@ -33,6 +30,15 @@ const realtime = new RealtimeHub({
   onGap: (details) => console.warn(JSON.stringify({ metric: 'ws_sequence_gap', ...details })),
   onClose: (details) => console.info(JSON.stringify({ metric: 'ws_disconnect', ...details })),
 })
+const matchRepository = new PrismaMatchRepository(prisma, 'demo', {
+  resetPauseMs: config.DEMO_RESET_PAUSE_MS,
+  onMatchReset: (matchId, generation) => {
+    const fans = realtime.publishReset(matchId, generation)
+    console.info(JSON.stringify({ metric: 'demo_match_reset', matchId, generation, fanCount: fans }))
+  },
+})
+const userRepository = new PrismaUserRepository(prisma)
+const simulator = createSimulatorService(matchRepository, { intervalMs: config.SIMULATOR_INTERVAL_MS, leaseMs: config.SIMULATOR_LEASE_MS, onError: (error) => console.error('Demo simulator tick failed.', error) })
 const outboxPublisher = createOutboxPublisher(new PrismaOutboxRepository(prisma), realtime, {
   intervalMs: 100,
   onPublished: (details) => console.info(JSON.stringify({ metric: 'delivery_fanout', ...details })),
